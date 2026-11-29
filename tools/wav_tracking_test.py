@@ -125,7 +125,7 @@ def main():
         run(["--tracking", "both", "--records", "A", known])
         for options in ([], ["--records"], ["--tracking"],
                         ["--tracking", "bad", "A", silence],
-                        ["--unknown", "A", silence], ["B", silence], ["A"]):
+                        ["--unknown", "A", silence], ["X", silence], ["A"]):
             run(options, expected=2)
     print(f"PASS: {checks} WAV recorder CLI/input checks")
 

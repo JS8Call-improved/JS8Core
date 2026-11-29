@@ -138,7 +138,9 @@ int main(int argc, char** argv) {
   }
   if (!valid || argc < mode_arg + 2 ||
       (std::string_view(argv[mode_arg]) != "A" && std::string_view(argv[mode_arg]) != "a" &&
-       std::string_view(argv[mode_arg]) != "E" && std::string_view(argv[mode_arg]) != "e")) {
+       std::string_view(argv[mode_arg]) != "E" && std::string_view(argv[mode_arg]) != "e" &&
+       std::string_view(argv[mode_arg]) != "B" && std::string_view(argv[mode_arg]) != "b" &&
+       std::string_view(argv[mode_arg]) != "C" && std::string_view(argv[mode_arg]) != "c")) {
     std::fprintf(stderr,
                  "usage: %s [--records] [--tracking disabled|frequency|timing|both] "
                  "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] "
@@ -187,6 +189,14 @@ int main(int argc, char** argv) {
       state.params.nsubmodes = 1 << 0;
       state.params.kposA = window_start;
       state.params.kszA = static_cast<int>(std::min<std::size_t>(samples.size(), 15 * kJs8RxSampleRate));
+    } else if (mode == 'B' || mode == 'b') {
+      state.params.nsubmodes = 1 << 1;
+      state.params.kposB = window_start;
+      state.params.kszB = static_cast<int>(std::min<std::size_t>(samples.size(), 10 * kJs8RxSampleRate));
+    } else if (mode == 'C' || mode == 'c') {
+      state.params.nsubmodes = 1 << 2;
+      state.params.kposC = window_start;
+      state.params.kszC = static_cast<int>(std::min<std::size_t>(samples.size(), 6 * kJs8RxSampleRate));
     } else if (mode == 'E' || mode == 'e') {
       state.params.nsubmodes = 1 << 3;
       state.params.kposE = window_start;

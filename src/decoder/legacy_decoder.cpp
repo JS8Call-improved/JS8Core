@@ -85,6 +85,35 @@ constexpr float kOsdMaxDiscrepancy = 0.065f;
 // answer that reaches the CRC check has about a 1 in 4,096 chance of being
 // wrong; this gap cuts how many reach it.
 constexpr float kOsdMinRunnerUpGap = 0.0025f;
+// Fast fading (Doppler spread near or above the tone spacing: 6.25 Hz at
+// Normal, 3.125 Hz at Slow) spreads each tone's power onto its neighbours, and
+// JS8 maps bits straight to tone numbers (no Gray code), so a misread
+// neighbour costs up to 3 bits. The spread reading scores each tone by its own
+// energy and its two neighbours', weighted t / (1 + t) / noise with t (signal
+// to noise) measured separately for the centre and the neighbours on the 21
+// known Costas tones: the detector for a Rayleigh-faded tone of known spread
+// (Q65's fast-fading decoder uses the same form). Bits come from all 8 tone
+// scores. It runs in its own stage after every other decode path (the
+// ordinary passes and their retries, tracking, tracked SIC and deep sync), on
+// the candidates the last ordinary pass left undecoded, so it cannot take
+// their frames or their optional time; kSpreadBudget tries per submode, and
+// its results are report-only. It runs only when all 21 Costas symbols were
+// demodulated, the Costas tones show spread (neighbour signal at least
+// kSpreadMinShare of the centre's), the centre signal is at least
+// kSpreadMinSignal times the noise (on noise-only audio, when the reading ran
+// inside each attempt, every candidate that reached it was below 4), and at least kSpreadMinSync of the 21 Costas tones
+// are read right by the spread reading. Belief propagation runs first; ordered statistics decoding follows
+// with its own limits. Those were set on the spread step's own answers (real
+// traffic sets and noise, picked on half the files, checked on the other
+// half) so that answers reaching the CRC check without being the sent frame
+// (each about 1 in 4,096 of a wrong frame) are no more per right frame than
+// the last try's: 1.149 against 1.176 on the check half.
+constexpr float kSpreadMinShare = 0.2f;
+constexpr double kSpreadMinSignal = 4.0;
+constexpr int kSpreadMinSync = 9;
+constexpr int kSpreadBudget = 64;
+constexpr float kSpreadOsdMaxDiscrepancy = 0.060f;
+constexpr float kSpreadOsdMinRunnerUpGap = 0.00375f;
 // A last-try answer that passes the CRC check is still refused when no
 // unpacker reads it: fast data when type bit 4 is set, else data, heartbeat,
 // compound or directed (JS8Call-improved's order). Such a frame would be shown
@@ -170,6 +199,8 @@ class ChannelDecoder {
                          DecodeControl const& control, DeepSyncWindow* deferred = nullptr);
   std::size_t deep_sync(dec_data const& data, DeepSyncWindow& window, EventEmitter emit,
                         DecodeControl const& control);
+  std::size_t spread_stage(dec_data const& data, Frame::Map const* deep_decoded,
+                           EventEmitter emit, DecodeControl const& control);
 
  private:
   using Spectrum = std::array<std::complex<float>, Mode::fft_span / 2 + 1>;
@@ -207,7 +238,13 @@ class ChannelDecoder {
       std::optional<decoder::TrackedTrajectory>* trajectory = nullptr,
       DecodeControl const* control = nullptr, decoder::CoherentCostasPeak const* deep = nullptr,
       bool coherent_likelihood = false, int* adaptive_budget = nullptr,
-      RetryBudget* retry_budget = nullptr);
+      RetryBudget* retry_budget = nullptr, int* spread_budget = nullptr);
+  // Spread reading stage (see kSpreadMinShare): the candidates the last
+  // ordinary pass left undecoded, the frames reported for this submode, and
+  // the received sample count, kept for spread_stage().
+  std::vector<Candidate> spread_pending_;
+  Frame::Map spread_known_;
+  int spread_count_ = 0;
 
   // --- Signal reconstruction -----------------------------------------------
 
@@ -680,7 +717,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     SymbolTracking tracking, int received_samples,
     std::optional<decoder::TrackedTrajectory>* trajectory, DecodeControl const* control,
     decoder::CoherentCostasPeak const* deep, [[maybe_unused]] bool coherent_likelihood,
-    int* adaptive_budget, RetryBudget* retry_budget)
+    int* adaptive_budget, RetryBudget* retry_budget, int* spread_budget)
     -> std::optional<AttemptResult> {
   if (trajectory) trajectory->reset();
   auto allowed = [&] {
@@ -769,6 +806,13 @@ auto ChannelDecoder<Mode>::attempt_decode(
       rotation_limit = std::max(rotation_limit, best_time + Mode::payload_samples);
   }
 #endif
+  // The spread stage reads the whole frame when it is in the received audio;
+  // the ordinary window above stops at a fixed index and cuts later frames.
+  int symbol_limit = demodulation_limit;
+  if (spread_budget && best_time >= 0 && best_time + Mode::payload_samples <= received_limit) {
+    symbol_limit = best_time + Mode::payload_samples;
+    rotation_limit = std::max(rotation_limit, symbol_limit);
+  }
 
   float const phase_step = -best_delta * (kTau / down_rate);
   std::complex<float> const rotation_step = std::polar(1.0f, phase_step);
@@ -793,6 +837,9 @@ auto ChannelDecoder<Mode>::attempt_decode(
     for (int row = 0; row < kToneRows; ++row)
       tone_power[row][symbol] = std::abs(symbol_fft_[row]) / 1000.0f;
   };
+
+  // Energy just below tone 0 and just above tone 7, for the spread reading.
+  std::array<std::array<float, kChannelSymbols>, 2> edge_energy{};
 
   std::vector<std::complex<float>> tracked_symbols;
   std::optional<decoder::TrackedTrajectory> fitted_trajectory;
@@ -833,7 +880,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     if (!allowed()) return std::nullopt;
     int const start = best_time + symbol * Mode::downsample_sps;
     bool const legacy_symbol = !tracked_symbols.empty() ||
-        (start >= 0 && start + Mode::downsample_sps <= demodulation_limit);
+        (start >= 0 && start + Mode::downsample_sps <= symbol_limit);
     bool demodulate = legacy_symbol;
 #if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
     demodulate |= observations.has_value();
@@ -856,7 +903,13 @@ auto ChannelDecoder<Mode>::attempt_decode(
       std::copy_n(symbol_fft_.begin(), kToneRows, bins.begin());
     }
 #endif
-    if (legacy_symbol) store_magnitudes(symbol);
+    if (legacy_symbol) {
+      store_magnitudes(symbol);
+      edge_energy[0][static_cast<std::size_t>(symbol)] =
+          std::norm(symbol_fft_[Mode::downsample_sps - 1] / 1000.0f);
+      edge_energy[1][static_cast<std::size_t>(symbol)] =
+          std::norm(symbol_fft_[kToneRows] / 1000.0f);
+    }
   }
 
   int sync_matches = 0;
@@ -996,6 +1049,110 @@ auto ChannelDecoder<Mode>::attempt_decode(
     if (trajectory) *trajectory = fitted_trajectory;
     return AttemptResult{std::move(frame), subtracted};
   };
+
+  // Spread reading (see kSpreadMinShare), called from spread_stage() only.
+  // Report-only, like the other retries.
+  auto spread_retry = [&]() -> std::optional<AttemptResult> {
+    if (*spread_budget <= 0 || !optional_allowed()) return std::nullopt;
+    // Every Costas symbol must have been demodulated: symbols outside the
+    // demodulated window are left at zero, not measured.
+    if (best_time < 0 || best_time + Mode::payload_samples > symbol_limit) return std::nullopt;
+    // tone_power holds FFT magnitudes; the reading works on energies.
+    auto energy = [&](int symbol, int tone) -> float {
+      auto const s = static_cast<std::size_t>(symbol);
+      if (tone < 0) return edge_energy[0][s];
+      if (tone >= kToneRows) return edge_energy[1][s];
+      float const magnitude = tone_power[static_cast<std::size_t>(tone)][s];
+      return magnitude * magnitude;
+    };
+    // Centre, neighbour and noise energy on the 21 Costas tones.
+    double centre = 0.0, side = 0.0, rest = 0.0;
+    int rest_count = 0;
+    for (std::size_t block = 0; block < kCostas.size(); ++block) {
+      for (int column = 0; column < 7; ++column) {
+        int const symbol = static_cast<int>(block) * 36 + column;
+        int const tone = kCostas[block][static_cast<std::size_t>(column)];
+        centre += energy(symbol, tone);
+        side += 0.5 * (energy(symbol, tone - 1) + energy(symbol, tone + 1));
+        for (int other = 0; other < kToneRows; ++other) {
+          if (std::abs(other - tone) > 1) {
+            rest += energy(symbol, other);
+            ++rest_count;
+          }
+        }
+      }
+    }
+    double const noise = rest_count ? rest / rest_count : 0.0;
+    if (!(noise > 0.0)) return std::nullopt;
+    double const t0 = std::max(0.0, centre / 21.0 - noise) / noise;
+    double const t1 = std::max(0.0, side / 21.0 - noise) / noise;
+    if (t0 < kSpreadMinSignal || t1 < kSpreadMinShare * t0) return std::nullopt;
+    double const w0 = t0 / (1.0 + t0) / noise;
+    double const w1 = t1 / (1.0 + t1) / noise;
+    auto scores = [&](int symbol, std::array<double, kToneRows>& score) {
+      for (int tone = 0; tone < kToneRows; ++tone) {
+        score[static_cast<std::size_t>(tone)] =
+            w0 * energy(symbol, tone) +
+            w1 * (energy(symbol, tone - 1) + energy(symbol, tone + 1));
+      }
+    };
+    std::array<double, kToneRows> score{};
+    int spread_sync = 0;
+    for (std::size_t block = 0; block < kCostas.size(); ++block) {
+      for (int column = 0; column < 7; ++column) {
+        scores(static_cast<int>(block) * 36 + column, score);
+        auto const best = std::max_element(score.begin(), score.end()) - score.begin();
+        if (best == kCostas[block][static_cast<std::size_t>(column)]) ++spread_sync;
+      }
+    }
+    if (spread_sync < kSpreadMinSync || !optional_allowed()) return std::nullopt;
+    --*spread_budget;
+
+    std::array<float, kCodeLength> spread_llr{};
+    for (int data = 0; data < kDataSymbols; ++data) {
+      scores(data < 29 ? 7 + data : 43 + (data - 29), score);
+      double const top = *std::max_element(score.begin(), score.end());
+      for (int bit = 0; bit < 3; ++bit) {
+        double one = 0.0, zero = 0.0;
+        for (int tone = 0; tone < kToneRows; ++tone) {
+          double const weight = std::exp(score[static_cast<std::size_t>(tone)] - top);
+          ((tone >> (2 - bit)) & 1 ? one : zero) += weight;
+        }
+        spread_llr[static_cast<std::size_t>(3 * data + bit)] = static_cast<float>(
+            std::clamp(std::log((one + 1e-300) / (zero + 1e-300)), -20.0, 20.0));
+      }
+    }
+
+    auto report = [&]() -> std::optional<AttemptResult> {
+      if (!accepts_codeword(6, sync) || !optional_allowed()) return std::nullopt;
+      auto frame = make_frame();
+      if (!suitable_last_try(frame, frequency, offset)) return std::nullopt;
+      return finalize(std::move(frame), sync, false);
+    };
+    hard_errors = decoder::belief_propagation(spread_llr, payload, codeword, 60, true, nullptr,
+                                              control);
+    if (auto result = report()) return result;
+
+    // Ordered statistics decoding of the spread reading, with its own limits.
+    if (!optional_allowed()) return std::nullopt;
+    float evidence = 0.0f;
+    for (float value : spread_llr) evidence += std::abs(value);
+    if (evidence <= 0.0f) return std::nullopt;
+    std::array<float, kCodeLength> refined{};
+    decoder::refine_reliabilities(spread_llr, kRefineRounds, kRefineFeedback, refined);
+    float discrepancy = 0.0f;
+    float runner_up = 0.0f;
+    hard_errors = decoder::ordered_statistics_decode(spread_llr, payload, codeword, kOsdOrder,
+                                                     &discrepancy, true, &runner_up, &refined,
+                                                     control);
+    if (hard_errors < 0 || discrepancy > kSpreadOsdMaxDiscrepancy * evidence ||
+        runner_up - discrepancy < kSpreadOsdMinRunnerUpGap * evidence) {
+      hard_errors = -1;
+      return std::nullopt;
+    }
+    return report();
+  };
+  if (spread_budget) return spread_retry();
 
   constexpr int max_rescue_checks = 14;
   constexpr int max_aided_checks = 8;
@@ -1335,9 +1492,13 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                            data.params.aided_redemodulation ? 2 : 0,
                            data.params.adaptive_whitening ? 4 : 0,
                            data.params.quadratic_phase ? 3 : 0};
+  spread_pending_.clear();
+  spread_known_.clear();
+  spread_count_ = 0;
 
   for (int pass = 1; pass <= 3; ++pass) {
     if (control.is_canceled()) break;
+    spread_pending_.clear();
     auto candidates = find_candidates(data.params.nfa, data.params.nfb, &control);
     if (candidates.empty()) break;
 
@@ -1369,7 +1530,10 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                                     data.params.coherent_likelihood,
                                     data.params.adaptive_sic ? &adaptive_budget : nullptr,
                                     &retry_budget);
-      if (!result) continue;
+      if (!result) {
+        if (data.params.spread_reading) spread_pending_.push_back(candidate);
+        continue;
+      }
       changed |= result->subtracted;
 
       int const rounded_snr = static_cast<int>(std::round(snr));
@@ -1477,6 +1641,10 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
   }
 
   auto const decoded_count = decoded.size();
+  if (data.params.spread_reading && !control.is_canceled()) {
+    spread_known_ = decoded;
+    spread_count_ = count;
+  }
   if (deferred && !control.is_canceled()) *deferred = {count, std::move(decoded)};
   return decoded_count;
 }
@@ -1549,6 +1717,37 @@ std::size_t ChannelDecoder<Mode>::deep_sync(dec_data const& data, DeepSyncWindow
                          slot->first.text, slot->first.type, 1.0f - hard_errors / 60.0f,
                          Mode::event_mode});
   }
+  return added;
+}
+
+template <typename Mode>
+std::size_t ChannelDecoder<Mode>::spread_stage(dec_data const& data, Frame::Map const* deep_decoded,
+                                               EventEmitter emit, DecodeControl const& control) {
+  int const count = spread_count_;
+  spread_count_ = 0;
+  if (count == 0 || spread_pending_.empty() || !control.allow_optional()) return 0;
+  // Rebuild from the final residual after original and tracked cancellation.
+  prepare_baseband();
+  int budget = kSpreadBudget, no_rescue = 0;
+  std::size_t added = 0;
+  for (auto const& candidate : spread_pending_) {
+    if (budget <= 0 || !control.allow_optional()) break;
+    float frequency = candidate.frequency, offset = candidate.offset, snr = 0.0f;
+    int hard_errors = -1;
+    auto result = attempt_decode(false, false, frequency, offset, hard_errors, snr, no_rescue,
+                                 emit, SymbolTracking::Disabled, count, nullptr, &control, nullptr,
+                                 false, nullptr, nullptr, &budget);
+    if (!result || (deep_decoded && deep_decoded->contains(result->frame))) continue;
+    int const rounded_snr = static_cast<int>(std::round(snr));
+    auto [slot, inserted] = spread_known_.try_emplace(std::move(result->frame), rounded_snr);
+    if (!inserted) continue;
+    ++added;
+    emit(events::Decoded{data.params.utc, rounded_snr, offset - Mode::start_seconds, frequency,
+                         slot->first.text, slot->first.type, 1.0f - hard_errors / 60.0f,
+                         Mode::event_mode});
+    reported_.push_back({frequency, offset, slot->first});
+  }
+  spread_pending_.clear();
   return added;
 }
 
@@ -1627,6 +1826,21 @@ std::size_t decode_with_control(DecodeState const& state,
     finish(decoder_c, deep_c);
     finish(decoder_b, deep_b);
     finish(decoder_a, deep_a);
+  }
+
+  // The spread reading gets only the time left after every other decode path,
+  // deep sync included, so it cannot take their frames or their time.
+  if (state.params.spread_reading) {
+    auto spread = [&](auto& decoder, int bit, DeepSyncWindow const& window) {
+      if (decoder && (submodes & (1 << bit)) != 0)
+        total += decoder->spread_stage(state, state.params.deep_sync ? &window.decoded : nullptr,
+                                       emit, control);
+    };
+    spread(decoder_i, ProfileI::bit_index, deep_i);
+    spread(decoder_e, ProfileE::bit_index, deep_e);
+    spread(decoder_c, ProfileC::bit_index, deep_c);
+    spread(decoder_b, ProfileB::bit_index, deep_b);
+    spread(decoder_a, ProfileA::bit_index, deep_a);
   }
 
   control.is_canceled();

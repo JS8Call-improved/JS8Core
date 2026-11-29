@@ -1,0 +1,82 @@
+# Validation sets: <set name> <generator> <seed> <generator options>
+# Generators: real = js8core-real-gen, synth = js8core-synth-gen.
+#
+# 48 real-traffic sets: one list of 700 messages, seed 2101, at Normal (n),
+# Fast (f), Turbo (t) and Slow (s); flat, ITU-R F.1487 mid-latitude disturbed
+# fading (1 Hz, 2 ms) and crowded; plain, drift (_d, up to 0.25 Hz/s), clock
+# offset (_c, up to 1 s) and both (_dc).
+rn_flat real 2101 speed=normal
+rn_flat_d real 2101 speed=normal drift=0.25
+rn_flat_c real 2101 speed=normal clock=1
+rn_flat_dc real 2101 speed=normal drift=0.25 clock=1
+rn_fade real 2101 speed=normal fade=1,2
+rn_fade_d real 2101 speed=normal fade=1,2 drift=0.25
+rn_fade_c real 2101 speed=normal fade=1,2 clock=1
+rn_fade_dc real 2101 speed=normal fade=1,2 drift=0.25 clock=1
+rn_crowd real 2101 speed=normal signals=60
+rn_crowd_d real 2101 speed=normal signals=60 drift=0.25
+rn_crowd_c real 2101 speed=normal signals=60 clock=1
+rn_crowd_dc real 2101 speed=normal signals=60 drift=0.25 clock=1
+rf_flat real 2101 speed=fast
+rf_flat_d real 2101 speed=fast drift=0.25
+rf_flat_c real 2101 speed=fast clock=1
+rf_flat_dc real 2101 speed=fast drift=0.25 clock=1
+rf_fade real 2101 speed=fast fade=1,2
+rf_fade_d real 2101 speed=fast fade=1,2 drift=0.25
+rf_fade_c real 2101 speed=fast fade=1,2 clock=1
+rf_fade_dc real 2101 speed=fast fade=1,2 drift=0.25 clock=1
+rf_crowd real 2101 speed=fast signals=37
+rf_crowd_d real 2101 speed=fast signals=37 drift=0.25
+rf_crowd_c real 2101 speed=fast signals=37 clock=1
+rf_crowd_dc real 2101 speed=fast signals=37 drift=0.25 clock=1
+rt_flat real 2101 speed=turbo
+rt_flat_d real 2101 speed=turbo drift=0.25
+rt_flat_c real 2101 speed=turbo clock=1
+rt_flat_dc real 2101 speed=turbo drift=0.25 clock=1
+rt_fade real 2101 speed=turbo fade=1,2
+rt_fade_d real 2101 speed=turbo fade=1,2 drift=0.25
+rt_fade_c real 2101 speed=turbo fade=1,2 clock=1
+rt_fade_dc real 2101 speed=turbo fade=1,2 drift=0.25 clock=1
+rt_crowd real 2101 speed=turbo signals=19
+rt_crowd_d real 2101 speed=turbo signals=19 drift=0.25
+rt_crowd_c real 2101 speed=turbo signals=19 clock=1
+rt_crowd_dc real 2101 speed=turbo signals=19 drift=0.25 clock=1
+rs_flat real 2101 speed=slow
+rs_flat_d real 2101 speed=slow drift=0.25
+rs_flat_c real 2101 speed=slow clock=1
+rs_flat_dc real 2101 speed=slow drift=0.25 clock=1
+rs_fade real 2101 speed=slow fade=1,2
+rs_fade_d real 2101 speed=slow fade=1,2 drift=0.25
+rs_fade_c real 2101 speed=slow fade=1,2 clock=1
+rs_fade_dc real 2101 speed=slow fade=1,2 drift=0.25 clock=1
+rs_crowd real 2101 speed=slow signals=60
+rs_crowd_d real 2101 speed=slow signals=60 drift=0.25
+rs_crowd_c real 2101 speed=slow signals=60 clock=1
+rs_crowd_dc real 2101 speed=slow signals=60 drift=0.25 clock=1
+#
+# Fast-fading sets (ITU-R F.1487 two-path model), 25 files per level, 4 random
+# frames per file: high-latitude moderate (10 Hz, 3 ms), low-latitude
+# disturbed (10 Hz, 6 ms), high-latitude disturbed (30 Hz, 7 ms).
+itu_hm_s synth 71 fade=10,3 files=25 levels=0,-4,-8,-12
+itu_ld_s synth 72 fade=10,6 files=25 levels=0,-4,-8,-12
+itu_hd_s synth 73 fade=30,7 files=25 levels=0,-4,-8,-12
+itu_hm_f synth 81 fade=10,3 files=25 levels=0,-4,-8,-12
+itu_ld_f synth 82 fade=10,6 files=25 levels=0,-4,-8,-12
+itu_hm_g synth 85 fade=10,3 files=25 levels=0,-4,-8,-12
+itu_ld_g synth 86 fade=10,6 files=25 levels=0,-4,-8,-12
+bhm_f synth 91 speed=fast fade=10,3 files=25 levels=0,-4,-8,-12
+bld_f synth 92 speed=fast fade=10,6 files=25 levels=0,-4,-8,-12
+chm_f synth 93 speed=turbo fade=10,3 files=25 levels=0,-4,-8,-12
+cld_f synth 94 speed=turbo fade=10,6 files=25 levels=0,-4,-8,-12
+#
+# Noise only (no signal; truth.tsv lists the 4 frames that are not sent).
+noise4 synth 21 noise files=400
+bnoise synth 53 speed=fast noise files=400
+cnoise synth 54 speed=turbo noise files=400
+enoise synth 115 speed=slow noise files=100
+#
+# Crowded sets for processor time.
+crowd60 synth 31 signals=60 files=10 levels=-19,-20,-21
+bcrowd synth 55 speed=fast signals=37 files=20 levels=-15,-16,-17,-18
+ccrowd synth 56 speed=turbo signals=19 files=20 levels=-12,-13,-14,-15
+ecrowd synth 116 speed=slow signals=60 files=10 levels=-21,-22,-23
