@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s [--records] [--tracking disabled|frequency|timing|both] "
                  "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] "
-                 "<mode A|B|C|E> <file.wav>...\n", argv[0]);
+                 "<mode A|E> <file.wav>...\n", argv[0]);
     return 2;
   }
 
