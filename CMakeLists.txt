@@ -189,6 +189,12 @@ add_executable(js8core-spread-reading-test EXCLUDE_FROM_ALL tools/spread_reading
 target_include_directories(js8core-spread-reading-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-spread-reading-test PRIVATE js8core)
 
+# Validation audio generators (tools/validation/README.md); built on request only.
+add_executable(js8core-real-gen EXCLUDE_FROM_ALL tools/validation/real_gen.cpp)
+target_link_libraries(js8core-real-gen PRIVATE js8core)
+add_executable(js8core-synth-gen EXCLUDE_FROM_ALL tools/validation/synth_gen.cpp)
+target_link_libraries(js8core-synth-gen PRIVATE js8core)
+
 add_executable(js8core-coherent-costas-test EXCLUDE_FROM_ALL tools/coherent_costas_test.cpp)
 target_include_directories(js8core-coherent-costas-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-coherent-costas-test PRIVATE js8core)
