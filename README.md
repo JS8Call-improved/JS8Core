@@ -215,15 +215,18 @@ existing attempts and reports CRC-valid recoveries without subtracting them
 from the audio. Set `EngineConfig::quadratic_phase` or
 `DecodeParams::quadratic_phase` to `false` to disable the retry.
 
-The spread reading retry is enabled by default for fast fading, where Doppler
+The spread reading is enabled by default for fast fading, where Doppler
 spread moves tone power onto neighbouring tones. It runs only when the Costas
 pilots show that spread, scores each tone together with its two neighbours,
-and tries belief propagation and then OSD on those likelihoods. It runs under
-the optional decode budget on ordinary attempts (not tracked or deep sync
-attempts), after every other retry has failed, and reports CRC-valid frames
-without subtracting them from the audio. Set
-`EngineConfig::spread_reading` or `DecodeParams::spread_reading` to `false` to
-disable the retry. See [the validation notes](docs/spread-reading-validation.md).
+and tries belief propagation and then OSD on those likelihoods. It runs in its
+own stage after every other decode path (the ordinary passes and their
+retries, tracking, tracked SIC and deep sync), under the optional decode
+budget, on the candidates the ordinary passes left undecoded, only when the
+whole frame is in the received audio. It reports CRC-valid frames without
+subtracting them from the audio. Set `EngineConfig::spread_reading` or
+`DecodeParams::spread_reading` to `false` to disable it. See
+[the validation notes](docs/spread-reading-validation.md); the test audio can
+be remade with `tools/validation/`.
 
 ## Adaptive interference cancellation
 
