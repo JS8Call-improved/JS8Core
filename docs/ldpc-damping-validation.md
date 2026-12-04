@@ -140,3 +140,17 @@ iterative tone scores, while these audio tests showed no corresponding
 sensitivity gain.
 The recorded benchmark is limited to the pinned Normal and Slow WAVs;
 larger real-world and crowded-band recordings were not evaluated.
+
+## BP loop optimization
+
+The reverse slot for each edge is derived at compile time from the canonical
+parity graph, removing a search per edge per iteration. Against the original
+loop, median isolated BP CPU time fell by 8.0% for undamped fixed LLRs, 7.1%
+for fixed LLRs at alpha 0.30, and 3.5% for iterative inputs at alpha 0.30
+(eight paired Release runs on Apple Silicon). Outputs and iteration counts
+matched. Fusing the separate `tanh` traversal into the update loop slowed
+each isolated workload and was not adopted.
+
+In four runs of the 315-window audio suite, median/p95 wall time changed
+from 19.11/83.81 ms to 18.96/83.72 ms. All 233 recovered audio frames and
+all 31 pinned WAV frame records matched; no false decodes were observed.
