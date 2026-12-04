@@ -68,6 +68,25 @@ constexpr auto kParityMatrix = build_parity_matrix();
 constexpr int kMaxCheckDegree = 7;
 constexpr int kMaxBitDegree = 3;
 
+// For each check edge, find its slot in the bit's incoming messages once.
+consteval auto derive_reverse_edge_slots() {
+  std::array<std::array<std::uint8_t, kMaxCheckDegree>, data::kParityBits> slots{};
+  for (std::size_t check = 0; check < slots.size(); ++check) {
+    auto const& node = data::kCheckNodes[check];
+    for (int edge = 0; edge < node.count; ++edge) {
+      auto const& neighbors = data::kBitChecks[node.bits[edge]];
+      auto const slot = std::find(neighbors.begin(), neighbors.end(), static_cast<int>(check));
+      if (slot == neighbors.end() ||
+          std::find(slot + 1, neighbors.end(), static_cast<int>(check)) != neighbors.end()) {
+        throw "invalid reverse LDPC edge";
+      }
+      slots[check][edge] = static_cast<std::uint8_t>(slot - neighbors.begin());
+    }
+  }
+  return slots;
+}
+constexpr auto kReverseEdgeSlots = derive_reverse_edge_slots();
+
 }  // namespace
 
 std::uint8_t word_for(char c) {
@@ -266,14 +285,8 @@ int belief_propagation(std::array<float, 174> const& llr,
       CheckNode const& node = kCheckNodes[static_cast<std::size_t>(check)];
       for (int j = 0; j < node.count; ++j) {
         int const bit = node.bits[j];
-        float message = posterior[static_cast<std::size_t>(bit)];
-        for (int k = 0; k < kMaxBitDegree; ++k) {
-          if (kBitChecks[static_cast<std::size_t>(bit)]
-                       [static_cast<std::size_t>(k)] == check) {
-            message -= check_to_bit[static_cast<std::size_t>(bit)]
-                                    [static_cast<std::size_t>(k)];
-          }
-        }
+        auto const slot_index = kReverseEdgeSlots[check][j];
+        float message = posterior[bit] - check_to_bit[bit][slot_index];
         auto& slot = bit_to_check[static_cast<std::size_t>(check)]
                                  [static_cast<std::size_t>(j)];
         if (damping > 0.0f && iteration > 0 &&
