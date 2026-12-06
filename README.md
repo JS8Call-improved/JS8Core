@@ -265,6 +265,15 @@ downsampled-grid candidate epoch. See
 refinement algorithm, guardrails, deterministic rescue fixture, submode sweep,
 and adaptive-cancellation interaction.
 
+## Alternate SIC residual recovery
+
+Set `EngineConfig::alternate_sic_residual` (or the matching `DecodeParams`
+field) to try one additional search on a short-filter cancellation residual.
+The decoder rebuilds that residual from the original audio after primary
+decoding, using the remaining optional budget. It reports validated additional
+frames without modifying the primary residual. The option is disabled by
+default. See [alternate SIC validation](docs/alternate-sic-validation.md).
+
 ## LDPC near-miss recovery
 
 Two budgeted retries are enabled by default after the ordinary decode passes and
