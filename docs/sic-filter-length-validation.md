@@ -106,14 +106,23 @@ pass, and the run is clean under ASan+UBSan.
 
 The sweep found one deterministic fixture where a longer filter recovers a weak
 frame the baseline misses (`rescue-near-co-channel`: Normal, strong 5000 at
-1500 Hz, weak 150 at 1504 Hz — a 4 Hz separation — weak starting at 1.4 s):
+1500 Hz, weak 140 at 1504 Hz — a 4 Hz separation — weak starting at 1.4 s):
 
 | Filter | Taps | Weak frame |
 |---|---:|---|
 | Baseline (fixed) | 1400 | **missing** |
-| 1 symbol | 1920 | decoded |
+| 1 symbol | 1920 | **missing** |
 | 2 symbols | 3840 | **decoded (rescued)** |
 | 3 symbols (policy default) | 5760 | **missing again** |
+
+The weak amplitude was retuned (150 → 140) after the fixture noise moved from
+`std::normal_distribution` to a portable Box–Muller transform over `std::mt19937`
+(`tools/portable_noise.hpp`): `std::normal_distribution` is not bit-identical
+across C++ standard libraries, so a single marginal draw is platform-brittle.
+At 140 the rescue has margin on both sides — amplitudes 136–146 miss under the
+baseline and rescue under the 2-symbol policy, while 147+ decodes under the
+baseline — and the decode decisions are identical under libc++ (AppleClang) and
+libstdc++ (GCC).
 
 The test asserts the rescue at the 2-symbol multiplier. Note the rescue occurs
 at **one to two symbol durations, not the three-symbol default**: the 5760-tap

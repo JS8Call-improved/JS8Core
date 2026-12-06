@@ -5,6 +5,7 @@
 // the known mixture with only the targeted signal removed.
 #pragma once
 
+#include "portable_noise.hpp"
 #include "tracking_waveform.hpp"
 
 #include <algorithm>
@@ -126,10 +127,9 @@ inline std::vector<std::int16_t> mixture(std::vector<std::vector<float>> const& 
                                          double noise_sigma, std::uint32_t seed,
                                          int window_samples) {
   std::mt19937 random(seed);
-  std::normal_distribution<double> noise(0.0, noise_sigma);
   std::vector<std::int16_t> audio(static_cast<std::size_t>(window_samples));
   for (int i = 0; i < window_samples; ++i) {
-    double value = noise_sigma > 0.0 ? noise(random) : 0.0;
+    double value = noise_sigma > 0.0 ? test::portable_normal(random, 0.0, noise_sigma) : 0.0;
     for (auto const& component : components)
       value += component[static_cast<std::size_t>(i)];
     audio[static_cast<std::size_t>(i)] =

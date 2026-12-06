@@ -290,10 +290,15 @@ int main() {
   // exposes the weak frame and recovers it. The 3-symbol default (5760 taps) is
   // too long in this regime and re-masks the weak frame; see
   // docs/sic-filter-length-validation.md for the full sweep and recommendation.
+  // The weak amplitude is retuned for the portable Box–Muller noise in
+  // portable_noise.hpp (std::normal_distribution is not bit-identical across
+  // standard libraries); 140 keeps the rescue on both libc++ and libstdc++
+  // with margin on either side (130/135 miss under both filters, 150 decodes
+  // under the baseline and removes the rescue).
   run_case(Case{Fixture{"rescue-near-co-channel", protocol::SubmodeId::A,
       {Signal{.message = "STRONG-TONE-", .amplitude = 5000.0, .base_hz = 1500.0,
               .start_seconds = 0.55},
-       Signal{.message = "WEAK-ECHO---", .amplitude = 150.0, .base_hz = 1504.0,
+       Signal{.message = "WEAK-ECHO---", .amplitude = 140.0, .base_hz = 1504.0,
               .start_seconds = 1.4}},
       1200.0},
       /*policy_multiplier=*/2.0f, /*expect_policy_rescue=*/true});
