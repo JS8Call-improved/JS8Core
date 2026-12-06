@@ -1,7 +1,7 @@
 # Speed-dependent SIC subtraction filter
 
-`EngineConfig::speed_dependent_sic_filter` (default `false`) and
-`DecodeParams::speed_dependent_sic_filter` select the ordinary
+`EngineConfig::speed_dependent_sic_filter` (default `true`) and
+`DecodeParams::speed_dependent_sic_filter` (default `true`) select the ordinary
 reconstructed-signal subtraction filter policy. When enabled, the filter length
 is
 

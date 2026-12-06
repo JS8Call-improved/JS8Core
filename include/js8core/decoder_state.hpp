@@ -64,8 +64,8 @@ struct DecodeParams {
   float candidate_timing_radius = 0.5f;
   // Speed-dependent ordinary SIC subtraction filter length: the larger of
   // the fixed floor and the symbol-duration multiplier times the mode's
-  // symbol samples. Disabled preserves the existing filter behavior exactly.
-  bool speed_dependent_sic_filter = false;
+  // symbol samples. Set to false to preserve the fixed 1400-tap filter.
+  bool speed_dependent_sic_filter = true;
   // Symbol-duration multiplier for the enabled policy. Zero, negative, or
   // non-finite values select the 3.0 policy default. Benchmarks override it
   // at runtime without recompilation.

@@ -173,9 +173,9 @@ struct EngineConfig {
   int secondary_candidate_limit = 8;
   float candidate_timing_radius = 0.5f;
   // Speed-dependent ordinary SIC subtraction filter length (floor vs.
-  // symbol-duration multiplier times the mode's symbol samples). Disabled by
-  // default: the existing fixed-length filter behavior is preserved exactly.
-  bool speed_dependent_sic_filter = false;
+  // symbol-duration multiplier times the mode's symbol samples). Set to false
+  // to preserve the fixed 1400-tap filter.
+  bool speed_dependent_sic_filter = true;
   // Symbol-duration multiplier for the enabled policy. Invalid values select
   // the 3.0 policy default. Benchmarks override it at runtime.
   float sic_filter_symbol_multiplier = 0.0f;
