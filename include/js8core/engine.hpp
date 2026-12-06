@@ -68,6 +68,7 @@ struct Decoded {
   // This new CRC result was obtained on the optional tracked-cancellation residual.
   bool after_tracked_sic = false;
   bool iterative_demapping_used = false;
+  bool after_alternate_sic = false;
 };
 
 struct IterativeDemappingStats {
@@ -128,6 +129,29 @@ struct SampleAccurateSicStats {
   double last_confidence = 0.0;
 };
 
+struct AlternateSicStats {
+  enum class Skip {
+    None, NoCancellation, SameFilter, IncompleteHistory, Budget, ReplayRejected, NoOpportunity
+  };
+  Skip skip = Skip::None;
+  std::size_t attempts = 0;
+  std::size_t replayed = 0;
+  std::size_t adaptive_replayed = 0;
+  std::size_t tracked_replayed = 0;
+  std::size_t replay_rejected = 0;
+  std::size_t filter_replacements = 0;
+  std::size_t candidates = 0;
+  std::size_t decode_attempts = 0;
+  std::size_t ldpc_attempts = 0;
+  std::size_t crc_failures = 0;
+  std::size_t duplicates = 0;
+  std::size_t recoveries = 0;
+  double primary_energy = 0.0;
+  double alternate_energy = 0.0;
+  std::size_t scratch_decoder_bytes = 0; // Excludes temporary heap and FFT work.
+  std::uint64_t elapsed_us = 0;
+};
+
 // Summary emitted after a decode pass.
 struct DecodeFinished {
   std::size_t decoded = 0;
@@ -145,6 +169,7 @@ struct DecodeFinished {
   // Normal, Fast, Turbo, Slow, Ultra. Full-rate timing refinement counters.
   // Slots whose submode did not run keep mode = -1 and zero counts.
   std::array<SampleAccurateSicStats, 5> sample_accurate_sic{};
+  std::array<AlternateSicStats, 5> alternate_sic{};
 };
 
 // A UI-oriented spectrum snapshot.
@@ -210,6 +235,13 @@ struct EngineConfig {
   float sample_accurate_sic_search_radius = 1.0f;
   // Symbols per correlation block, clamped to [1, 8].
   int sample_accurate_sic_block_symbols = 4;
+  bool alternate_sic_residual = false;
+  int alternate_sic_filter_length = 1400;
+  int alternate_sic_max_passes = 1;
+  int alternate_sic_replay_limit = 8;
+  int alternate_sic_candidate_limit = 8;
+  bool alternate_sic_targeted = false;
+  bool alternate_sic_quality_selection = false;
 };
 
 // Request to encode and transmit a user message.

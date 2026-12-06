@@ -81,6 +81,13 @@ struct DecodeParams {
   float sample_accurate_sic_search_radius = 1.0f;
   // Symbols per correlation block for the refinement search. Clamped to [1, 8].
   int sample_accurate_sic_block_symbols = 4;
+  bool alternate_sic_residual = false;
+  int alternate_sic_filter_length = 1400;
+  int alternate_sic_max_passes = 1;  // Currently bounded to one.
+  int alternate_sic_replay_limit = 8;
+  int alternate_sic_candidate_limit = 8;
+  bool alternate_sic_targeted = false;
+  bool alternate_sic_quality_selection = false;
 };
 
 // Per-frame observation from the optional full-rate timing refinement.
@@ -121,6 +128,8 @@ struct DecodeState {
   // Entries are indexed in protocol slot order (A, B, C, E, I), matching
   // residual_out. Null entries add no records.
   std::array<std::vector<SicTimingRecord>*, 5> sic_timing_out{};
+  // Successfully rebuilt alternate residual, in the same slot order as residual_out.
+  std::array<std::vector<float>*, 5> alternate_residual_out{};
 };
 
 struct SpectrumState {
