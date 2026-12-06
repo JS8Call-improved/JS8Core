@@ -66,6 +66,8 @@ struct RetryBudget {
   int redemodulation;
   int whitening;
   int quadratic;
+  int sequence;
+  int sequence_symbols;
 };
 
 // Last try (pass 6): ordered statistics decoding of the full-evidence reading
@@ -933,7 +935,10 @@ auto ChannelDecoder<Mode>::attempt_decode(
   std::optional<decoder::PilotChannel> affine_channel;
   bool const try_whitening = retry_budget && retry_budget->whitening > 0;
   bool const try_quadratic = retry_budget && retry_budget->quadratic > 0;
-  if ((coherent_likelihood || try_whitening || try_quadratic) && (!control || control->allow_optional()) &&
+  bool const try_sequence = retry_budget && retry_budget->sequence > 0 &&
+      complete_frame && !deep && tracking == SymbolTracking::Disabled;
+  if ((coherent_likelihood || try_whitening || try_quadratic || try_sequence) &&
+      (!control || control->allow_optional()) &&
       (tracking != SymbolTracking::Disabled || complete_frame)) {
     observations.emplace();
   }
@@ -1329,7 +1334,32 @@ auto ChannelDecoder<Mode>::attempt_decode(
 #endif
   };
 
-  if (!source_pass || !optional_allowed()) return quadratic_retry();
+  auto final_retry = [&]() -> std::optional<AttemptResult> {
+    if (auto result = quadratic_retry()) return result;
+#if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
+    if (!try_sequence || !observations || sync_matches < kOsdMinSyncMatches || !optional_allowed())
+      return std::nullopt;
+    --retry_budget->sequence;
+    if (!disturbance)
+      disturbance = decoder::estimate_disturbance(*observations, kCostas, true, control);
+    if (!disturbance) return std::nullopt;
+    auto const llrs = decoder::make_sequence_likelihoods(
+        *observations, kCostas, *disturbance, retry_budget->sequence_symbols, control);
+    if (!llrs) return std::nullopt;
+    run_bp(*llrs, 2, 60, true, control, ldpc_damping);
+    if (!accepts_codeword(2, sync) || !optional_allowed()) return std::nullopt;
+    auto frame = make_frame();
+    if (!suitable_last_try(frame, frequency, offset)) return std::nullopt;
+    for (int symbol = 0; symbol < kChannelSymbols; ++symbol)
+      for (int row = 0; row < kToneRows; ++row)
+        tone_power[row][symbol] = std::abs((*observations)[symbol][row]) / 1000.0f;
+    return finalize(std::move(frame), sync, false);
+#else
+    return std::nullopt;
+#endif
+  };
+
+  if (!source_pass || !optional_allowed()) return final_retry();
   if (retry_budget->rescue > 0) {
     --retry_budget->rescue;
     auto const seed_llrs = near_miss_llrs;
@@ -1350,7 +1380,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
 
   if (retry_budget->redemodulation <= 0 || near_miss.failed_checks > max_aided_checks ||
       !complete_frame || !optional_allowed())
-    return quadratic_retry();
+    return final_retry();
   --retry_budget->redemodulation;
 
   // Replay coarse extraction from the actual FFT center, including the
@@ -1364,7 +1394,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
   auto const aided = decoder::redemodulate_near_miss(
       std::span(channel_).first(received_limit), best_time, Mode::downsample_sps,
       down_rate, near_miss.bits, kCostas, control);
-  if (aided.samples.empty()) return quadratic_retry();
+  if (aided.samples.empty()) return final_retry();
   for (int symbol = 0; symbol < kChannelSymbols; ++symbol) {
     if (!optional_allowed()) return std::nullopt;
     std::copy_n(aided.samples.begin() + symbol * Mode::downsample_sps,
@@ -1374,13 +1404,13 @@ auto ChannelDecoder<Mode>::attempt_decode(
   }
   hard_errors = decoder::belief_propagation(pass_two_llrs(received_limit), payload, codeword,
                                            60, true, nullptr, control);
-  if (!accepts_codeword(2, aided.sync_power) || !optional_allowed()) return quadratic_retry();
+  if (!accepts_codeword(2, aided.sync_power) || !optional_allowed()) return final_retry();
   constexpr float channel_resolution = 12000.0f / Mode::ds_fft_span;
   float const aided_hz = std::round(acquisition_frequency / channel_resolution) * channel_resolution +
       best_delta + static_cast<float>(aided.frequency_hz);
   float const aided_dt = refined_offset + static_cast<float>(aided.timing_samples / down_rate);
   auto frame = make_frame();
-  if (!suitable_last_try(frame, aided_hz, aided_dt)) return quadratic_retry();
+  if (!suitable_last_try(frame, aided_hz, aided_dt)) return final_retry();
   frequency = aided_hz;
   offset = aided_dt;
   return finalize(std::move(frame), aided.sync_power, false);
@@ -1559,7 +1589,10 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
   RetryBudget retry_budget{data.params.ldpc_rescue ? 4 : 0,
                            data.params.aided_redemodulation ? 2 : 0,
                            data.params.adaptive_whitening ? 4 : 0,
-                           data.params.quadratic_phase ? 3 : 0};
+                           data.params.quadratic_phase ? 3 : 0,
+                           (data.params.coherent_sequence_symbols == 2 ||
+                            data.params.coherent_sequence_symbols == 3) ? 4 : 0,
+                           data.params.coherent_sequence_symbols};
 
   for (int pass = 1; pass <= 3; ++pass) {
     if (control.is_canceled()) break;

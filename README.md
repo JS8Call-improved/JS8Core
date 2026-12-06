@@ -215,6 +215,15 @@ existing attempts and reports CRC-valid recoveries without subtracting them
 from the audio. Set `EngineConfig::quadratic_phase` or
 `DecodeParams::quadratic_phase` to `false` to disable the retry.
 
+### Experimental coherent sequence demapping
+
+The decoder tries a three-symbol coherent block likelihood after the established
+per-candidate decode paths. It uses phase continuity across data symbols and
+reports validated recoveries without using them for cancellation. Set
+`EngineConfig::coherent_sequence_symbols` (or the matching `DecodeParams`
+field) to `2` for shorter blocks or `0` to disable the retry. See
+[initial validation](docs/coherent-sequence-validation.md).
+
 ## Adaptive interference cancellation
 
 Adaptive interference cancellation is enabled by default. After a CRC-validated

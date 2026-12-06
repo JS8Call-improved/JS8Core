@@ -70,6 +70,8 @@ struct DecodeParams {
   // non-finite values select the 3.0 policy default. Benchmarks override it
   // at runtime without recompilation.
   float sic_filter_symbol_multiplier = 0.0f;
+  // Coherent sequence retry: 3 symbols by default, 2 for shorter blocks, 0 to disable.
+  int coherent_sequence_symbols = 3;
 };
 
 struct DecodeState {

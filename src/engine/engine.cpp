@@ -228,6 +228,7 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.candidate_timing_radius = config_.candidate_timing_radius;
     ring_.params.speed_dependent_sic_filter = config_.speed_dependent_sic_filter;
     ring_.params.sic_filter_symbol_multiplier = config_.sic_filter_symbol_multiplier;
+    ring_.params.coherent_sequence_symbols = config_.coherent_sequence_symbols;
     ring_.params.quadratic_phase = config_.quadratic_phase;
 
     align_ring(aligned_now());
