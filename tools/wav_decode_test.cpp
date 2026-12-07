@@ -344,6 +344,16 @@ int main(int argc, char** argv) {
     // separately, using the expected JS8Core counts for the pinned fixtures.
     if (records) continue;
 
+    // The report-only coherent sequence retry can find this transmission
+    // on successive residuals. Require exactly one report for the recovery.
+    if (basename == "A_2_6.wav" &&
+        std::count_if(baseline.begin(), baseline.end(), [](auto const& frame) {
+          return frame.type == 3 && frame.data == "SIsrh8l+CDqU" &&
+              std::abs(frame.frequency - 839.625f) < 3.0f && std::abs(frame.xdt - 0.50f) < 0.05f;
+        }) != 1) {
+      std::fprintf(stderr, "%s: expected one coherent sequence reference frame\n", argv[arg]);
+      ++failures;
+    }
     // A_1_4 and A_2_5 are the same recording; JS8Core's last-try decoder
     // recovers one more frame than the pinned desktop decoder on each.
     // The extended ordinary window also recovers a frame in A_2_9.
@@ -361,7 +371,7 @@ int main(int argc, char** argv) {
     };
     static constexpr std::array<Known, 9> kReference = {{
         {"A_1_4.wav", 5}, {"A_2_1.wav", 0}, {"A_2_3.wav", 3},
-        {"A_2_5.wav", 5}, {"A_2_6.wav", 4}, {"A_2_9.wav", 10},
+        {"A_2_5.wav", 5}, {"A_2_6.wav", 5}, {"A_2_9.wav", 10},
         {"A_3_3.wav", 3}, {"E_1_1.wav", 1}, {"E_2_1.wav", 1},
     }};
     for (auto const& known : kReference) {

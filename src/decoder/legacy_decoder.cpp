@@ -1350,6 +1350,13 @@ auto ChannelDecoder<Mode>::attempt_decode(
     if (!accepts_codeword(2, sync) || !optional_allowed()) return std::nullopt;
     auto frame = make_frame();
     if (!suitable_last_try(frame, frequency, offset)) return std::nullopt;
+    // This report-only retry can rediscover a frame after a later SIC pass.
+    // Do not emit the same transmission again just because its SNR improved.
+    if (std::any_of(reported_.begin(), reported_.end(), [&](auto const& prior) {
+          return prior.frame == frame && std::abs(prior.frequency - frequency) <= 3.0f &&
+              std::abs(prior.offset - offset) <= 0.05f;
+        }))
+      return std::nullopt;
     for (int symbol = 0; symbol < kChannelSymbols; ++symbol)
       for (int row = 0; row < kToneRows; ++row)
         tone_power[row][symbol] = std::abs((*observations)[symbol][row]) / 1000.0f;
