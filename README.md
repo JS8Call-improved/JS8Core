@@ -252,6 +252,19 @@ unchanged. See
 for the filter construction, deterministic cancellation and rescue fixtures,
 the submode sweep, per-submode recommendations, and remaining limitations.
 
+## Sample-accurate SIC timing refinement
+
+Ordinary reconstructed-signal subtraction refines the subtraction start to the
+nearest full-rate (12 kHz) integer sample by default
+(`EngineConfig::sample_accurate_sic` and `DecodeParams::sample_accurate_sic`
+default to `true`), with `sample_accurate_sic_search_radius` (default `1.0`
+downsampled samples) and `sample_accurate_sic_block_symbols` (default `4`
+symbols). Set `sample_accurate_sic` to `false` to preserve the
+downsampled-grid candidate epoch. See
+[sample-accurate SIC validation](docs/sample-accurate-sic-validation.md) for the
+refinement algorithm, guardrails, deterministic rescue fixture, submode sweep,
+and adaptive-cancellation interaction.
+
 ## LDPC near-miss recovery
 
 Two budgeted retries are enabled by default after the ordinary decode passes and

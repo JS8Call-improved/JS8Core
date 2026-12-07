@@ -33,6 +33,7 @@
 #include "decode_quality.hpp"
 #include "decoder_tables.hpp"
 #include "frame_history.hpp"
+#include "full_rate_timing.hpp"
 #include "ldpc.hpp"
 #include "soft_likelihood.hpp"
 #if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
@@ -213,6 +214,10 @@ class ChannelDecoder {
       std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control);
   // Ordinary SIC subtraction counters for the most recent decode.
   events::SicFilterStats const& sic_stats() const { return sic_stats_; }
+  // Full-rate timing refinement counters for the most recent decode.
+  events::SampleAccurateSicStats const& sic_timing_stats() const {
+    return sic_timing_stats_;
+  }
 
  private:
   using Spectrum = std::array<std::complex<float>, Mode::fft_span / 2 + 1>;
@@ -256,7 +261,7 @@ class ChannelDecoder {
       bool coherent_likelihood = false, int* adaptive_budget = nullptr,
       RetryBudget* retry_budget = nullptr, IterativeCapture* iterative = nullptr,
        float ldpc_damping = 0.0f, AcquisitionWindow* acquisition = nullptr,
-       bool extra_candidate = false);
+       bool extra_candidate = false, DecodeParams const* params = nullptr);
 
   // --- Signal reconstruction -----------------------------------------------
 
@@ -280,6 +285,13 @@ class ChannelDecoder {
   int subtract_filter_samples_ = 0;
   // Ordinary subtraction counters for the current decode.
   events::SicFilterStats sic_stats_;
+  // Full-rate timing refinement counters for the current decode.
+  events::SampleAccurateSicStats sic_timing_stats_;
+  // Per-frame timing hook for the current decode (null when not requested).
+  std::vector<SicTimingRecord>* sic_timing_out_ = nullptr;
+  // Longest contiguous received prefix in samples_. Samples past this point
+  // wrap to the ring start and must not be treated as adjacent audio.
+  int contiguous_samples_ = 0;
   alignas(64) std::array<std::complex<float>, Mode::ds_fft_span / 2 + 1> baseband_spectrum_{};
   alignas(64) std::array<std::complex<float>, Mode::fft_span / 2 + 1> spectrum_{};
   alignas(64) std::array<std::complex<float>, kComplexCapacity> channel_{};
@@ -303,6 +315,16 @@ class ChannelDecoder {
   Coefficients coefficients_{};
 
   inline static const auto& kCostas = protocol::costas(Mode::costas_type);
+
+  // Frame symbols carrying the shared Costas sync arrays: three 7-symbol
+  // blocks at 0-6, 36-42, and 72-78.
+  inline static const std::array<bool, kChannelSymbols> kSyncSymbols = [] {
+    std::array<bool, kChannelSymbols> mask{};
+    for (int block = 0; block < 3; ++block)
+      for (int column = 0; column < 7; ++column)
+        mask[static_cast<std::size_t>(block * 36 + column)] = true;
+    return mask;
+  }();
 
   inline static const auto kTaper = [] {
     std::array<std::array<float, Mode::taper_span + 1>, 2> taper{};
@@ -857,7 +879,8 @@ auto ChannelDecoder<Mode>::attempt_decode(
     std::optional<decoder::TrackedTrajectory>* trajectory, DecodeControl const* control,
     decoder::CoherentCostasPeak const* deep, [[maybe_unused]] bool coherent_likelihood,
     int* adaptive_budget, RetryBudget* retry_budget, IterativeCapture* iterative,
-    float ldpc_damping, AcquisitionWindow* acquisition, bool extra_candidate)
+    float ldpc_damping, AcquisitionWindow* acquisition, bool extra_candidate,
+    DecodeParams const* params)
     -> std::optional<AttemptResult> {
   if (trajectory) trajectory->reset();
   auto allowed = [&] {
@@ -1163,10 +1186,79 @@ auto ChannelDecoder<Mode>::attempt_decode(
     legacy_encode(frame.type, kCostas, frame.text.data(), tones.data());
     bool subtracted = false;
     if (cancel_signal && subtract && !deep) {
+      auto reference = make_reference(tones, frequency);
+      int start = best_time * Mode::downsample_factor;
+      if (params && params->sample_accurate_sic) {
+        float radius = params->sample_accurate_sic_search_radius;
+        if (!std::isfinite(radius) || radius < 0.0f) radius = 1.0f;
+        radius = std::min(radius, 8.0f);
+
+        decoder::FullRateTimingConfig config;
+        config.radius_samples = static_cast<int>(
+            std::lround(radius * static_cast<float>(Mode::downsample_factor)));
+        config.block_symbols =
+            std::clamp(params->sample_accurate_sic_block_symbols, 1, 8);
+        config.agreement_tolerance = std::max(1, Mode::downsample_factor / 8);
+        config.peak_separation = std::max(1, config.radius_samples / 2);
+        config.min_improvement = 0.001;
+        config.min_relative_improvement = 0.0;
+        config.min_support = 0.5;
+        config.min_peak_margin = 0.0;
+        config.min_data_score = 0.01;
+
+        // Samples past contiguous_samples_ wrap to the ring start and are not
+        // adjacent audio, so the refinement only sees the contiguous prefix.
+        int const contiguous = std::clamp(contiguous_samples_, 0, received_samples);
+        auto const refined = decoder::refine_full_rate_timing(
+            std::span<float const>(samples_.data(),
+                                   static_cast<std::size_t>(contiguous)),
+            reference, start, Mode::nsps, kSyncSymbols, config, control);
+
+        ++sic_timing_stats_.attempts;
+        sic_timing_stats_.elapsed_us += refined.elapsed_us;
+        if (refined.budget_exhausted) {
+          ++sic_timing_stats_.budget_skipped;
+        } else if (refined.accepted) {
+          ++sic_timing_stats_.corrected;
+          start = refined.refined_start;
+        } else if (refined.correction_samples != 0) {
+          ++sic_timing_stats_.rejected;
+        } else {
+          ++sic_timing_stats_.unchanged;
+        }
+        sic_timing_stats_.last_correction_samples = refined.correction_samples;
+        sic_timing_stats_.last_correction_ms =
+            1000.0f * static_cast<float>(refined.correction_samples) /
+            static_cast<float>(kJs8RxSampleRate);
+        sic_timing_stats_.last_score_before = refined.score_before;
+        sic_timing_stats_.last_score_after = refined.score_after;
+        sic_timing_stats_.last_confidence = refined.confidence;
+
+        if (sic_timing_out_) {
+          SicTimingRecord record;
+          record.mode = Mode::event_mode;
+          record.original_start = refined.original_start;
+          record.refined_start = refined.refined_start;
+          record.correction_samples = refined.correction_samples;
+          record.score_before = refined.score_before;
+          record.score_after = refined.score_after;
+          record.sync_score_before = refined.sync_score_before;
+          record.sync_score_after = refined.sync_score_after;
+          record.data_score_before = refined.data_score_before;
+          record.data_score_after = refined.data_score_after;
+          record.confidence = refined.confidence;
+          record.support = refined.support;
+          record.peak_margin = refined.peak_margin;
+          record.accepted = refined.accepted;
+          record.ambiguous = refined.ambiguous;
+          record.budget_exhausted = refined.budget_exhausted;
+          sic_timing_out_->push_back(record);
+        }
+      }
       decoder::TrackedTrajectory const seed{12000.0, Mode::nsps,
-          static_cast<double>(best_time * Mode::downsample_factor), frequency};
-      subtracted = subtract_reference(make_reference(tones, frequency), best_time * Mode::downsample_factor,
-                                      tones, seed, received_samples, adaptive_budget, control);
+          static_cast<double>(start), frequency};
+      subtracted = subtract_reference(reference, start, tones, seed, received_samples,
+                                      adaptive_budget, control);
     }
 
     float signal_power = 0.0f;
@@ -1558,6 +1650,9 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
   sic_stats_.filter_samples = filter_length;
   sic_stats_.filter_ms = 1000.0f * static_cast<float>(filter_length) /
                            static_cast<float>(kJs8RxSampleRate);
+  sic_timing_stats_ = events::SampleAccurateSicStats{};
+  sic_timing_stats_.mode = Mode::event_mode;
+  sic_timing_out_ = data.sic_timing_out[static_cast<std::size_t>(Mode::bit_index)];
 
   if (control.is_canceled()) return 0;
   int const pos = std::max(0, position);
@@ -1588,6 +1683,7 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
           static_cast<float>(data.samples[static_cast<std::size_t>(pos + i)]);
     }
   }
+  contiguous_samples_ = std::min(count, available);
 
   Frame::Map decoded;
   reported_.clear();
@@ -1645,7 +1741,8 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                                     data.params.coherent_likelihood,
                                     data.params.adaptive_sic ? &adaptive_budget : nullptr,
                                      &retry_budget, iterative ? &capture : nullptr,
-                                      data.params.ldpc_damping, acquisition);
+                                      data.params.ldpc_damping, acquisition, false,
+                                      &data.params);
       if (!result) {
         if (capture.captured) iterative->candidates.push_back(std::move(saved));
         else if (capture.eligible && !control.is_canceled()) ++iterative->stats.budget_skipped;
@@ -2128,6 +2225,15 @@ std::size_t decode_with_control(DecodeState const& state,
   collect_sic(decoder_c, 2, ProfileC::bit_index);
   collect_sic(decoder_e, 3, ProfileE::bit_index);
   collect_sic(decoder_i, 4, ProfileI::bit_index);
+  auto collect_timing = [&](auto& decoder, std::size_t i, int bit) {
+    if (decoder && (submodes & (1 << bit)) != 0)
+      finished.sample_accurate_sic[i] = decoder->sic_timing_stats();
+  };
+  collect_timing(decoder_a, 0, ProfileA::bit_index);
+  collect_timing(decoder_b, 1, ProfileB::bit_index);
+  collect_timing(decoder_c, 2, ProfileC::bit_index);
+  collect_timing(decoder_e, 3, ProfileE::bit_index);
+  collect_timing(decoder_i, 4, ProfileI::bit_index);
   emit(finished);
   return total;
 }

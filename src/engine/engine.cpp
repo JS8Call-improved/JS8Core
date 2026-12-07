@@ -208,6 +208,13 @@ class Js8EngineImpl final : public Js8Engine {
         config_.sic_filter_symbol_multiplier > 8.0f) {
       config_.sic_filter_symbol_multiplier = 0.0f;
     }
+    if (!std::isfinite(config_.sample_accurate_sic_search_radius) ||
+        config_.sample_accurate_sic_search_radius < 0.0f ||
+        config_.sample_accurate_sic_search_radius > 8.0f) {
+      config_.sample_accurate_sic_search_radius = 1.0f;
+    }
+    config_.sample_accurate_sic_block_symbols =
+        std::clamp(config_.sample_accurate_sic_block_symbols, 1, 8);
     ring_.samples.resize(kRingFrames);
     ring_.params.nfa = 200;
     ring_.params.nfb = 2500;
@@ -229,6 +236,9 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.speed_dependent_sic_filter = config_.speed_dependent_sic_filter;
     ring_.params.sic_filter_symbol_multiplier = config_.sic_filter_symbol_multiplier;
     ring_.params.coherent_sequence_symbols = config_.coherent_sequence_symbols;
+    ring_.params.sample_accurate_sic = config_.sample_accurate_sic;
+    ring_.params.sample_accurate_sic_search_radius = config_.sample_accurate_sic_search_radius;
+    ring_.params.sample_accurate_sic_block_symbols = config_.sample_accurate_sic_block_symbols;
     ring_.params.quadratic_phase = config_.quadratic_phase;
 
     align_ring(aligned_now());
