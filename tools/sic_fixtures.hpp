@@ -208,6 +208,7 @@ inline DecodeState prepare_state(Fixture const& fixture, int window,
   state.params.coherent_likelihood = false;
   state.params.coherent_sequence_symbols = 0;
   state.params.adaptive_sic = false;
+  state.params.alternate_sic_residual = false;
   state.params.ldpc_rescue = false;
   state.params.aided_redemodulation = false;
   state.params.adaptive_whitening = false;
