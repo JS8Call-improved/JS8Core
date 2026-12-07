@@ -235,7 +235,7 @@ struct EngineConfig {
   float sample_accurate_sic_search_radius = 1.0f;
   // Symbols per correlation block, clamped to [1, 8].
   int sample_accurate_sic_block_symbols = 4;
-  bool alternate_sic_residual = false;
+  bool alternate_sic_residual = true;
   int alternate_sic_filter_length = 1400;
   int alternate_sic_max_passes = 1;
   int alternate_sic_replay_limit = 8;

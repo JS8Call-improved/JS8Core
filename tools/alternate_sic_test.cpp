@@ -15,6 +15,8 @@ using protocol::SubmodeId;
 using Skip = events::AlternateSicStats::Skip;
 using Clock = std::chrono::steady_clock;
 
+static_assert(EngineConfig{}.alternate_sic_residual && DecodeParams{}.alternate_sic_residual);
+
 struct Result {
   std::vector<float> primary;
   std::vector<float> alternate;

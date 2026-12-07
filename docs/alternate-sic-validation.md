@@ -1,7 +1,7 @@
 # Alternate SIC residual recovery
 
 `EngineConfig::alternate_sic_residual` and `DecodeParams::alternate_sic_residual`
-default to `false`. With the option enabled, the decoder can search one
+default to `true`; set either to `false` to opt out. The decoder can search one
 independently rebuilt residual per submode after the established primary
 decode, tracking, deep acquisition, iterative demapping and deferred candidate
 searches have finished. New results carry `Decoded::after_alternate_sic`.
@@ -121,9 +121,10 @@ median / 95th percentile of the whole decode call.
   The sole failure was the Slow candidate-acquisition case reproduced on
   `temp` before these changes.
 
-Keep the feature disabled by default. For an opt-in trial, use the 1400-sample
-filter and targeted bands without the quality gate, particularly on Fast:
-the gate lost 17 of the 18 demonstrated recoveries. No isolated-signal
-sensitivity gain is implied. Real-traffic and fully enabled decoder
-performance, including adaptive/tracked replay under load, remain to be
-measured.
+The default uses the full configured band and the 1400-sample replay filter.
+Targeted bands are available to reduce candidate and LDPC work, particularly
+on Fast. Keep the quality gate off unless evaluating it: it lost 17 of the
+18 demonstrated recoveries. No isolated-signal sensitivity gain is implied.
+The pinned WAV checks compare alternate-enabled output against the primary
+results before recording desktop parity. Real-traffic performance and
+adaptive/tracked replay under load remain to be measured.
