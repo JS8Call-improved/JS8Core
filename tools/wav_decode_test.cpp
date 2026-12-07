@@ -365,6 +365,14 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "%s: missing the extended-window reference frame\n", argv[arg]);
       ++failures;
     }
+    if (basename == "A_2_9.wav" &&
+        std::count_if(baseline.begin(), baseline.end(), [](auto const& frame) {
+          return frame.type == 3 && frame.data == "SISux-uGBfqM" &&
+              std::abs(frame.frequency - 592.625f) < 3.0f && std::abs(frame.xdt - 0.20f) < 0.05f;
+        }) != (wrap ? 0 : 1)) {
+      std::fprintf(stderr, "%s: unexpected sample-accurate SIC reference-frame count\n", argv[arg]);
+      ++failures;
+    }
     struct Known {
       char const* name;
       int expected;
@@ -376,9 +384,11 @@ int main(int argc, char** argv) {
     }};
     for (auto const& known : kReference) {
       if (basename != known.name) continue;
-      if (count != known.expected) {
+      // Sample-accurate SIC adds this recovery only when the window is contiguous.
+      int const expected = known.expected + (basename == "A_2_9.wav" && !wrap ? 1 : 0);
+      if (count != expected) {
         std::fprintf(stderr, "%s: expected reference %d decodes, received %d\n",
-                     argv[arg], known.expected, count);
+                     argv[arg], expected, count);
         ++failures;
       }
       break;
