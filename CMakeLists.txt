@@ -70,6 +70,7 @@ endif()
 
 if(JS8CORE_WITH_JS8NEXT)
   target_sources(js8core PRIVATE
+    src/js8next/codec.cpp
     src/js8next/modulator.cpp
     src/js8next/wire.cpp
   )
@@ -144,6 +145,17 @@ if(JS8CORE_WITH_JS8NEXT)
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   if(BUILD_TESTING)
     add_test(NAME js8next-interval COMMAND js8next-interval-test)
+  endif()
+
+  add_executable(js8next-codec-test EXCLUDE_FROM_ALL
+    tools/js8next_codec_test.cpp)
+  target_compile_features(js8next-codec-test PRIVATE cxx_std_20)
+  target_include_directories(js8next-codec-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
+  target_link_libraries(js8next-codec-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js8next-codec COMMAND js8next-codec-test)
+    set_tests_properties(js8next-codec PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
 
