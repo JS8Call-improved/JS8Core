@@ -89,6 +89,7 @@ target_include_directories(js8core
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor
 )
 target_link_libraries(js8core PUBLIC Threads::Threads)
@@ -134,6 +135,15 @@ if(JS8CORE_WITH_JS8NEXT)
   target_link_libraries(js8next-wire-test PRIVATE js8core)
   if(BUILD_TESTING)
     add_test(NAME js8next-wire COMMAND js8next-wire-test)
+  endif()
+
+  add_executable(js8next-interval-test EXCLUDE_FROM_ALL
+    tools/js8next_interval_test.cpp)
+  target_compile_features(js8next-interval-test PRIVATE cxx_std_20)
+  target_include_directories(js8next-interval-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  if(BUILD_TESTING)
+    add_test(NAME js8next-interval COMMAND js8next-interval-test)
   endif()
 endif()
 
