@@ -150,6 +150,8 @@ if(JS8CORE_WITH_JS8NEXT)
   add_executable(js8next-codec-test EXCLUDE_FROM_ALL
     tools/js8next_codec_test.cpp)
   target_compile_features(js8next-codec-test PRIVATE cxx_std_20)
+  target_compile_definitions(js8next-codec-test PRIVATE
+    JS8NEXT_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js8next/js8next_model.bin")
   target_include_directories(js8next-codec-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
   target_link_libraries(js8next-codec-test PRIVATE js8core)

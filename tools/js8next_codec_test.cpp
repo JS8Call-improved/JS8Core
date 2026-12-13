@@ -59,6 +59,9 @@ struct Report {
 
 int main(int argc, char** argv) {
   const char* path = argc > 1 ? argv[1] : std::getenv("JS8NEXT_MODEL");
+#ifdef JS8NEXT_MODEL_FILE
+  if (path == nullptr) path = JS8NEXT_MODEL_FILE;
+#endif
   if (path == nullptr) {
     std::printf("SKIP: set JS8NEXT_MODEL to the compact model file\n");
     return 77;
