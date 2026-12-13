@@ -72,6 +72,7 @@ if(JS8CORE_WITH_JS8NEXT)
   target_sources(js8core PRIVATE
     src/js8next/codec.cpp
     src/js8next/fec.cpp
+    src/js8next/frontend.cpp
     src/js8next/modulator.cpp
     src/js8next/wire.cpp
   )
@@ -137,6 +138,14 @@ if(JS8CORE_WITH_JS8NEXT)
   target_link_libraries(js8next-wire-test PRIVATE js8core)
   if(BUILD_TESTING)
     add_test(NAME js8next-wire COMMAND js8next-wire-test)
+  endif()
+
+  add_executable(js8next-frontend-test EXCLUDE_FROM_ALL
+    tools/js8next_frontend_test.cpp)
+  target_compile_features(js8next-frontend-test PRIVATE cxx_std_20)
+  target_link_libraries(js8next-frontend-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js8next-frontend COMMAND js8next-frontend-test)
   endif()
 
   add_executable(js8next-interval-test EXCLUDE_FROM_ALL
