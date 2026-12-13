@@ -22,6 +22,7 @@ project(js8core
 
 option(JS8CORE_WITH_VARI "Build varicode.cpp (required by the engine)" ON)
 option(JS8CORE_SOFT_DEMAPPER "Use noncoherent soft likelihoods on ordinary decode pass 2" ON)
+option(JS8CORE_WITH_JS8NEXT "Build the JS8Next (ByteFSK OTA/1) modem" ON)
 if(NOT JS8CORE_WITH_VARI)
   message(FATAL_ERROR "JS8CORE_WITH_VARI=OFF is not supported while the engine depends on varicode")
 endif()
@@ -64,6 +65,13 @@ if(JS8CORE_WITH_VARI)
     src/protocol/varicode_commands.cpp
     src/protocol/varicode_frames.cpp
     src/protocol/varicode_support.cpp
+  )
+endif()
+
+if(JS8CORE_WITH_JS8NEXT)
+  target_sources(js8core PRIVATE
+    src/js8next/modulator.cpp
+    src/js8next/wire.cpp
   )
 endif()
 
@@ -116,6 +124,17 @@ add_executable(js8core-version-test EXCLUDE_FROM_ALL tools/version_test.cpp)
 target_link_libraries(js8core-version-test PRIVATE js8core)
 if(BUILD_TESTING)
   add_test(NAME js8core-version COMMAND js8core-version-test)
+endif()
+
+if(JS8CORE_WITH_JS8NEXT)
+  add_executable(js8next-wire-test EXCLUDE_FROM_ALL tools/js8next_wire_test.cpp)
+  target_compile_features(js8next-wire-test PRIVATE cxx_std_20)
+  target_include_directories(js8next-wire-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
+  target_link_libraries(js8next-wire-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js8next-wire COMMAND js8next-wire-test)
+  endif()
 endif()
 
 if(JS8CORE_WITH_VARI)
