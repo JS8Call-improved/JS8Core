@@ -22,7 +22,7 @@ project(js8core
 
 option(JS8CORE_WITH_VARI "Build varicode.cpp (required by the engine)" ON)
 option(JS8CORE_SOFT_DEMAPPER "Use noncoherent soft likelihoods on ordinary decode pass 2" ON)
-option(JS8CORE_WITH_JS8NEXT "Build the JS8Next (ByteFSK OTA/1) modem" ON)
+option(JS8CORE_WITH_JS8NEXT "Build the JS8Next (ByteFSK OTA/1) modem" OFF)
 if(NOT JS8CORE_WITH_VARI)
   message(FATAL_ERROR "JS8CORE_WITH_VARI=OFF is not supported while the engine depends on varicode")
 endif()
@@ -69,12 +69,14 @@ if(JS8CORE_WITH_VARI)
 endif()
 
 if(JS8CORE_WITH_JS8NEXT)
+  target_compile_definitions(js8core PRIVATE JS8CORE_WITH_JS8NEXT)
   target_sources(js8core PRIVATE
     src/js8next/codec.cpp
     src/js8next/fec.cpp
     src/js8next/frontend.cpp
     src/js8next/modulator.cpp
     src/js8next/receiver.cpp
+    src/js8next/refine.cpp
     src/js8next/tracker.cpp
     src/js8next/wire.cpp
   )
@@ -488,6 +490,9 @@ install(TARGETS js8core EXPORT js8coreTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/js8core DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(JS8CORE_WITH_JS8NEXT)
+  install(DIRECTORY data/js8next DESTINATION ${CMAKE_INSTALL_DATADIR}/js8core)
+endif()
 install(EXPORT js8coreTargets FILE js8coreTargets.cmake
   NAMESPACE js8core:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/js8core)
 configure_package_config_file(

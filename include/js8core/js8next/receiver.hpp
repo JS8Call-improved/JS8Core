@@ -26,6 +26,7 @@ struct ReceiverConfig {
 
 struct ReceiveEvent {
   enum class Kind { Sync, Checked, Erasure, Message, Incomplete, Draft };
+  enum class Recovery { None, Replay, Deep, FollowingBlock };
   Kind kind;
   Mode mode;
   std::uint16_t block;
@@ -35,6 +36,7 @@ struct ReceiveEvent {
   std::string text;
   double frequency_offset_hz;
   double score;  // Sync correlation metric or checked channel evidence in bits.
+  Recovery recovery = Recovery::None;
 };
 
 // Streaming OTA/1 receiver. Each instance consumes a single tuned passband.

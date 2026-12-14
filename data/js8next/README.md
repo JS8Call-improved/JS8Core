@@ -9,6 +9,22 @@ The runtime never parses gzip or JSON. `js8core::js8next::Codec::load()` reads
 the flat little-endian asset directly; the format is documented in
 `tools/js8next/gen_model_bin.py`.
 
+## Use JS8Next
+
+Build with `-DJS8CORE_WITH_JS8NEXT=ON`. The enabled build installs the model
+and its notices under `share/js8core/js8next/` by default.
+
+Set `EngineConfig::js8next_model_path` to the installed model file (or the
+copy in this directory) and call `Js8Engine::transmit_js8next()` with a UTF-8
+message and a Normal or Slow profile. A turn starts independently of the JS8
+slot clock and uses the same audio output and rig PTT as JS8.
+
+To listen on the shared capture stream, set `EngineConfig::js8next_receive`
+with the tuned audio center. Leave `ReceiverConfig::mode` empty to search
+both profiles. The engine emits `js8next::ReceiveEvent` through `on_event`.
+`Message` carries complete UTF-8 text. `Draft` is provisional, and `Checked`
+and `Draft` carry fragment bytes that may end within a UTF-8 character.
+
 ## Regenerate
 
 ```sh

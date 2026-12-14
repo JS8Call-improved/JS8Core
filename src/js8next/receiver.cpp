@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <deque>
 #include <numbers>
 #include <stdexcept>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "js8core/js8next/frontend.hpp"
 #include "js8core/js8next/tracker.hpp"
 #include "js8core/js8next/wire.hpp"
+#include "js8next/detail/refine.hpp"
 
 namespace js8core::js8next {
 namespace {
@@ -19,6 +21,7 @@ namespace {
 using Sample = std::complex<double>;
 using Position = std::int64_t;
 using Kind = ReceiveEvent::Kind;
+using Recovery = ReceiveEvent::Recovery;
 constexpr Position kSearchStride = 640;
 constexpr Position kSearchWindow = kSearchStride + 48;
 
@@ -34,6 +37,7 @@ struct CheckedBlock {
   UnpackedFrame fragment;
   std::vector<std::uint8_t> tones;
   double evidence;
+  Recovery recovery = Recovery::None;
 };
 
 class Session {
@@ -83,9 +87,10 @@ class Session {
 
   std::optional<CheckedBlock> validate(
       const Codec& codec, std::vector<std::uint8_t> payload,
-      std::span<const double> rows, bool deep = false) const {
+      std::span<const double> rows, std::uint16_t sequence,
+      Recovery recovery = Recovery::None) const {
     if (payload.empty()) return std::nullopt;
-    const auto encoded = block_tones(profile, seq, payload);
+    const auto encoded = block_tones(profile, sequence, payload);
     const double prior = std::log(static_cast<double>(profile.tones));
     double evidence = 0.0;
     double score_sum = 0.0;
@@ -101,64 +106,119 @@ class Session {
     }
     evidence /= std::numbers::ln2;
     const double threshold = 8 * profile.payload_bytes + 10;
-    if (evidence < threshold ||
-        (deep && (score_sum - kDataSymbols * lock.amp * lock.amp) /
-                     std::numbers::ln2 < threshold)) {
+    if (evidence < threshold) return std::nullopt;
+    if ((recovery == Recovery::Deep || recovery == Recovery::FollowingBlock) &&
+        (score_sum - kDataSymbols * lock.amp * lock.amp) / std::numbers::ln2 < threshold) {
       return std::nullopt;
     }
     auto fragment = codec.unpack(payload);
     if (!fragment) return std::nullopt;
     return CheckedBlock{std::move(payload), std::move(*fragment),
-                        std::move(tones), evidence};
+                        std::move(tones), evidence, recovery};
   }
 
-  std::optional<CheckedBlock> decode(const Codec& codec, bool slow_recovery) {
-    const auto post = track.replay();
+  std::optional<CheckedBlock> deep_search(const Codec& codec,
+      std::span<const double> rows, std::uint16_t sequence, int multiplier,
+      Recovery recovery = Recovery::Deep) const {
+    if (rows.empty()) return std::nullopt;
+    auto payload = slow_list(profile, sequence, std::min(width * multiplier, 524288), rows);
+    if (!payload) return std::nullopt;
+    return validate(codec, std::move(*payload), rows, sequence, recovery);
+  }
+
+  std::optional<CheckedBlock> decode(const Codec& codec, std::span<const double> post,
+                                     const detail::Capture* capture) {
     std::vector<std::uint8_t> payload;
     if (beam.check(payload)) {
-      if (auto checked = validate(codec, std::move(payload), post)) return checked;
+      if (auto checked = validate(codec, std::move(payload), post, seq)) return checked;
     }
     const auto alternate = track.alternative();
     int multiplier = 4;
-    for (auto rows : {std::span(post), std::span(alternate)}) {
+    for (auto rows : {post, std::span(alternate)}) {
       BeamDecoder replay(profile, seq, std::min(width * multiplier, 65536));
       for (int i = 0; i < kDataSymbols; ++i) {
         replay.step(rows.subspan(i * profile.tones, profile.tones));
       }
       if (replay.check(payload)) {
-        if (auto checked = validate(codec, std::move(payload), rows)) return checked;
+        if (auto checked = validate(codec, std::move(payload), rows, seq, Recovery::Replay)) {
+          return checked;
+        }
       }
       multiplier = 8;
     }
-    if (profile.mode != Mode::Slow || !slow_recovery) return std::nullopt;
+    if (!capture) return std::nullopt;
     if (!has_check && lock.metric < 18.0) {
       const double noise = std::log(32.0) + lock.amp * lock.amp;
       double support = 0.0;
       for (int i = 0; i < kDataSymbols; ++i) {
-        support += log_sum_exp(std::span(post).subspan(i * 32, 32)) - noise;
+        support += log_sum_exp(post.subspan(i * 32, 32)) - noise;
       }
       if (support <= 6.0) return std::nullopt;
     }
-    int limit = std::min(width * 64, 524288);
-    for (auto rows : {std::span(post), std::span(alternate)}) {
-      if (auto candidate = slow_list(profile, seq, limit, rows)) {
-        if (auto checked = validate(codec, std::move(*candidate), rows, true)) return checked;
+    if (auto checked = deep_search(codec, post, seq, 64)) return checked;
+    if (!history.empty() && history.back().seq + 1 == seq) {
+      const auto fits = detail::anchored(*capture, history);
+      if (!fits.empty()) {
+        if (auto checked = deep_search(codec, fits.front(), seq, 32)) return checked;
       }
-      limit = std::min(width * 32, 524288);
+      if (auto checked = deep_search(codec, detail::constant_fit(*capture, history), seq, 32)) {
+        return checked;
+      }
+    }
+    if (auto checked = deep_search(codec, alternate, seq, 32)) return checked;
+    for (double shift : {0.13, -0.13}) {
+      if (auto checked = deep_search(codec, detail::shifted_endpoint(*capture, shift), seq, 16)) {
+        return checked;
+      }
     }
     return std::nullopt;
   }
 
+  void commit(CheckedBlock& block, std::uint16_t sequence,
+              std::vector<ReceiveEvent>& events) {
+    const auto& bytes = block.fragment.bytes;
+    auto checked = event(Kind::Checked, std::string(bytes.begin(), bytes.end()), block.evidence);
+    checked.block = sequence;
+    checked.recovery = block.recovery;
+    events.push_back(std::move(checked));
+    if (!gap) frames.push_back(std::move(block.payload));
+  }
+
+  void forget() {
+    gap = true;
+    frames.clear();
+    history.clear();
+    pending.reset();
+  }
+
   bool boundary(const Codec& codec, bool slow_recovery,
                 std::vector<ReceiveEvent>& events) {
-    auto checked = decode(codec, slow_recovery);
+    const auto post = track.replay();
+    std::optional<detail::Capture> capture;
+    if (profile.mode == Mode::Slow && slow_recovery) capture.emplace(seq, track);
+    auto checked = decode(codec, post, capture ? &*capture : nullptr);
     if (checked) {
       has_check = true;
       drops = 0;
-      const auto& bytes = checked->fragment.bytes;
-      events.push_back(event(Kind::Checked, std::string(bytes.begin(), bytes.end()),
-                             checked->evidence));
-      if (!gap) frames.push_back(std::move(checked->payload));
+      if (capture) {
+        capture->verify(checked->tones);
+        if (pending) {
+          for (const auto& fit : detail::anchored(*pending, history, &*capture)) {
+            auto earlier = deep_search(codec, fit, static_cast<std::uint16_t>(pending->seq),
+                                       32, Recovery::FollowingBlock);
+            if (!earlier || !earlier->fragment.more) continue;
+            commit(*earlier, static_cast<std::uint16_t>(pending->seq), events);
+            pending->verify(earlier->tones);
+            history.push_back(std::move(*pending));
+            pending.reset();
+            break;
+          }
+          if (pending) forget();
+        }
+        history.push_back(std::move(*capture));
+        while (history.size() > 3) history.pop_front();
+      }
+      commit(*checked, seq, events);
       if (!checked->fragment.more) {
         auto text = gap ? std::nullopt : codec.join(frames);
         events.push_back(text ? event(Kind::Message, std::move(*text))
@@ -167,8 +227,8 @@ class Session {
       }
     } else {
       ++drops;
-      gap = true;
-      frames.clear();
+      if (capture && !gap && drops == 1) pending = std::move(capture);
+      else forget();
       events.push_back(event(Kind::Erasure));
     }
     if (drops >= 2 || seq == 65535) {
@@ -201,6 +261,8 @@ class Session {
   bool gap = false;
   std::string last_draft;
   std::vector<std::vector<std::uint8_t>> frames;
+  std::deque<detail::Capture> history;
+  std::optional<detail::Capture> pending;
 };
 
 struct Channel {
@@ -301,8 +363,16 @@ class Receiver::Impl {
           continue;
         }
         if (final) {
+          const Position rewind = session.position() -
+              (kBlockSymbols * session.drops + (session.track.slots() - kPreambleSymbols)) *
+                  session.ns;
+          const bool retry = session.drops != 0;
           events.push_back(session.event(Kind::Incomplete));
           channel.session.reset();
+          if (retry) {
+            channel.cursor = std::max({channel.cursor, base + 1, rewind});
+            continue;
+          }
         }
         break;
       }

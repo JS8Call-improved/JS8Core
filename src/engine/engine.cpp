@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -37,6 +38,11 @@
 // JS8 80 modem
 #include "js8core/js8_80/demod_worker.hpp"
 #include "js8core/js8_80/modem.hpp"
+
+#ifdef JS8CORE_WITH_JS8NEXT
+#include "js8core/js8next/modulator.hpp"
+#include "js8core/js8next/wire.hpp"
+#endif
 
 #include "clock_math.hpp"
 
@@ -279,6 +285,23 @@ class Js8EngineImpl final : public Js8Engine {
     if (config_.submodes == 0) config_.submodes = default_submode_mask();
     set_submodes(config_.submodes);
 
+    if (config_.js8next_receive && config_.js8next_model_path.empty()) {
+      throw std::invalid_argument("JS8Next receive requires a model path");
+    }
+#ifdef JS8CORE_WITH_JS8NEXT
+    if (!config_.js8next_model_path.empty()) {
+      js8next_codec_ = js8next::Codec::load(config_.js8next_model_path);
+    }
+    if (config_.js8next_receive) {
+      config_.js8next_receive->sample_rate = kCaptureRate;
+      js8next_receiver_.emplace(js8next_codec_, *config_.js8next_receive);
+      js8next_thread_ = std::thread([this] { js8next_loop(); });
+    }
+#else
+    if (!config_.js8next_model_path.empty()) {
+      throw std::invalid_argument("JS8Next is disabled in this build");
+    }
+#endif
     build_slot_plans();
     start_decode_thread();
     if (tiered_recovery_enabled())
@@ -293,6 +316,16 @@ class Js8EngineImpl final : public Js8Engine {
 
   ~Js8EngineImpl() override {
     stop();
+#ifdef JS8CORE_WITH_JS8NEXT
+    if (js8next_thread_.joinable()) {
+      {
+        std::lock_guard lock(js8next_rx_mutex_);
+        js8next_stopping_ = true;
+      }
+      js8next_cv_.notify_one();
+      js8next_thread_.join();
+    }
+#endif
     shutdown_tx_thread();
     shutdown_decode_thread();
     shutdown_recovery_thread();
@@ -626,6 +659,12 @@ class Js8EngineImpl final : public Js8Engine {
     }
     
     if (produced > 0) {
+#ifdef JS8CORE_WITH_JS8NEXT
+      if (config_.js8next_receive && callbacks_.on_event) {
+        queue_js8next(rx_float_, capture_session,
+                      capture_epoch_.load(std::memory_order_acquire));
+      }
+#endif
       std::size_t const size = ring_.samples.size();
       std::size_t cursor = static_cast<std::size_t>(ring_.params.kin);
       for (std::size_t i = 0; i < produced; ++i) {
@@ -754,6 +793,60 @@ class Js8EngineImpl final : public Js8Engine {
     return true;
   }
 
+#ifdef JS8CORE_WITH_JS8NEXT
+  bool transmit_js8next(Js8NextTxRequest const& request) override {
+    if (!tx_permitted() || !js8next_codec_.valid() ||
+        !(request.center_hz > 200.0 && request.center_hz < kCaptureRate / 2.0 - 200.0) ||
+        !std::isfinite(request.tx_delay_s) || request.tx_delay_s < 0.0 ||
+        request.tx_delay_s > static_cast<double>(INT32_MAX) / 1000 ||
+        (request.mode != js8next::Mode::Normal && request.mode != js8next::Mode::Slow)) {
+      return false;
+    }
+    const auto& profile = js8next::profile(request.mode);
+    std::vector<float> audio;
+    try {
+      std::vector<std::vector<std::uint8_t>> frames;
+      {
+        std::lock_guard lock(js8next_codec_mutex_);
+        frames = js8next_codec_.pack(request.text, profile.payload_bytes);
+      }
+      if (frames.empty() || frames.size() > 65536) return false;
+      std::vector<std::uint8_t> tones(profile.preamble.begin(), profile.preamble.end());
+      tones.reserve(tones.size() + frames.size() * js8next::kBlockSymbols);
+      for (std::size_t i = 0; i < frames.size(); ++i) {
+        auto block = js8next::block_tones(profile, static_cast<std::uint16_t>(i), frames[i]);
+        tones.insert(tones.end(), block.begin(), block.end());
+      }
+      js8next::WaveformConfig wave;
+      wave.sample_rate = kCaptureRate;
+      wave.center_hz = request.center_hz;
+      audio = js8next::waveform(profile, tones, wave);
+    } catch (const std::exception& e) {
+      report_error(e.what());
+      return false;
+    }
+
+    std::lock_guard<std::recursive_mutex> guard(tx_lifecycle_mutex_);
+    if (tx_output_stopping_ || tx_shutdown_pending_.load() || !tx_permitted()) return false;
+    {
+      std::lock_guard lock(tx_mutex_);
+      tx_queue_.clear();
+      tx_current_.reset();
+      tx_settings_.tuning = false;
+      reset_tx_playback_locked(true);
+      tx_needs_playback_anchor_ = false;
+      tx_modulator_.stop();
+      tx_resampler_.reset();
+      const auto delay = std::llround(request.tx_delay_s * kCaptureRate);
+      const auto vox = vox_lead_ms_.load() * kCaptureRate / 1000;
+      js8next_tx_.emplace(Js8NextTurn{std::move(audio), 0, std::max<std::int64_t>(delay, vox)});
+    }
+    if (start_tx_output()) return true;
+    stop_transmit();
+    return false;
+  }
+#endif
+
   bool start_tune(double audio_frequency_hz, int submode, double tx_delay_s) override {
     std::lock_guard<std::recursive_mutex> guard(tx_lifecycle_mutex_);
     if (tx_output_stopping_ || tx_shutdown_pending_.load() ||
@@ -832,10 +925,21 @@ class Js8EngineImpl final : public Js8Engine {
   bool is_transmitting() const override { return tx_active_.load(); }
 
   bool is_transmitting_audio() const override {
+#ifdef JS8CORE_WITH_JS8NEXT
+    std::lock_guard lock(tx_mutex_);
+    if (js8next_tx_) {
+      return tx_active_.load() && tx_ready_.load() &&
+             js8next_tx_->position > 0 && !tx_draining_;
+    }
+#endif
     return tx_modulator_.is_active() && tx_ready_.load();
   }
 
   int tx_milliseconds_until_audio() const override {
+#ifdef JS8CORE_WITH_JS8NEXT
+    std::lock_guard lock(tx_mutex_);
+    if (js8next_tx_) return static_cast<int>(js8next_tx_->delay * 1000 / kCaptureRate);
+#endif
     return tx_modulator_.milliseconds_until_active();
   }
 
@@ -1155,6 +1259,69 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.syncStats = sync_stats_.load();
   }
 
+#ifdef JS8CORE_WITH_JS8NEXT
+  void queue_js8next(std::span<const float> samples, std::uint64_t session,
+                    std::uint64_t epoch) {
+    // A late decoder skips to the next contiguous portion of capture. Keep
+    // enough audio for offline callers to submit a complete Slow turn.
+    constexpr std::size_t max_samples = 120 * kCaptureRate;
+    std::lock_guard lock(js8next_rx_mutex_);
+    const bool changed = session != js8next_rx_session_ || epoch != js8next_rx_epoch_;
+    if (changed || js8next_pending_samples_ + samples.size() > max_samples) {
+      js8next_audio_.clear();
+      js8next_pending_samples_ = 0;
+      js8next_rx_session_ = session;
+      js8next_rx_epoch_ = epoch;
+      ++js8next_stream_;
+    }
+    samples = samples.last(std::min(samples.size(), max_samples));
+    while (!samples.empty()) {
+      const auto count = std::min(samples.size(), static_cast<std::size_t>(kCaptureRate / 2));
+      js8next_audio_.emplace_back(samples.begin(), samples.begin() + count);
+      js8next_pending_samples_ += count;
+      samples = samples.subspan(count);
+    }
+    js8next_cv_.notify_one();
+  }
+
+  void js8next_loop() {
+    std::uint64_t stream = 1;  // The constructor prepares the first receiver.
+    for (;;) {
+      std::uint64_t session, epoch, next_stream;
+      std::vector<float> samples;
+      {
+        std::unique_lock lock(js8next_rx_mutex_);
+        js8next_cv_.wait(lock, [this] { return js8next_stopping_ || !js8next_audio_.empty(); });
+        if (js8next_stopping_) return;
+        session = js8next_rx_session_;
+        epoch = js8next_rx_epoch_;
+        next_stream = js8next_stream_;
+        samples = std::move(js8next_audio_.front());
+        js8next_audio_.pop_front();
+        js8next_pending_samples_ -= samples.size();
+      }
+      if (!running_.load() || session != session_generation_.load() ||
+          epoch != capture_epoch_.load()) continue;
+      for (float& sample : samples) sample /= 32768.0f;
+      try {
+        std::vector<js8next::ReceiveEvent> events;
+        {
+          std::lock_guard lock(js8next_codec_mutex_);
+          if (stream != next_stream || !js8next_receiver_) {
+            js8next_receiver_.emplace(js8next_codec_, *config_.js8next_receive);
+            stream = next_stream;
+          }
+          events = js8next_receiver_->feed(samples);
+        }
+        for (auto& event : events) emit_event(std::move(event), session, epoch);
+      } catch (const std::exception& e) {
+        js8next_receiver_.reset();
+        report_error(e.what());
+      }
+    }
+  }
+#endif
+
   void schedule_decodes(std::vector<std::string>* deferred_logs, std::uint64_t session) {
     if (!callbacks_.on_event) return;
 
@@ -1393,6 +1560,29 @@ class Js8EngineImpl final : public Js8Engine {
       return sample;
     }
     if (!tx_active_.load() || tx_draining_) return 0.0f;
+#ifdef JS8CORE_WITH_JS8NEXT
+    if (js8next_tx_) {
+      auto& turn = *js8next_tx_;
+      if (turn.delay > 0) {
+        --turn.delay;
+        return 0.0f;
+      }
+      if (!tx_ready_.load()) {
+        if (turn.position == 0 && ++turn.waiting < 5 * kCaptureRate) return 0.0f;
+        error = turn.position == 0 ? "JS8Next TX aborted: PTT not ready"
+                                   : "JS8Next TX aborted: PTT readiness lost during turn";
+        tx_draining_ = true;
+        final_source_frame = output_frame;
+        return 0.0f;
+      }
+      const float sample = turn.samples[turn.position++];
+      if (turn.position == turn.samples.size()) {
+        tx_draining_ = true;
+        final_source_frame = output_frame;
+      }
+      return sample;
+    }
+#endif
     if (tx_settings_.tuning)
       return tx_ready_.load() ? tx_modulator_.next_sample() : 0.0f;
 
@@ -1432,6 +1622,9 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void reset_tx_playback_locked(bool starting) {
+#ifdef JS8CORE_WITH_JS8NEXT
+    js8next_tx_.reset();
+#endif
     // Queue an untimestamped frame for the UI countdown. Its actual epoch is
     // assigned when the output adapter asks for the first source sample.
     tx_needs_playback_anchor_ = starting && !tx_settings_.tuning;
@@ -2231,6 +2424,21 @@ class Js8EngineImpl final : public Js8Engine {
   std::vector<float> rx_float_;
   std::vector<std::int16_t> rx_input_;
 
+#ifdef JS8CORE_WITH_JS8NEXT
+  js8next::Codec js8next_codec_;
+  std::mutex js8next_codec_mutex_;
+  std::optional<js8next::Receiver> js8next_receiver_;
+  std::thread js8next_thread_;
+  std::mutex js8next_rx_mutex_;
+  std::condition_variable js8next_cv_;
+  std::deque<std::vector<float>> js8next_audio_;
+  std::size_t js8next_pending_samples_ = 0;
+  std::uint64_t js8next_rx_session_ = 0;
+  std::uint64_t js8next_rx_epoch_ = 0;
+  std::uint64_t js8next_stream_ = 0;
+  bool js8next_stopping_ = false;
+#endif
+
   // Transmit state.
   enum class LifecycleState { Stopped, Starting, Running, Stopping };
   std::mutex lifecycle_mutex_;
@@ -2250,6 +2458,15 @@ class Js8EngineImpl final : public Js8Engine {
   mutable std::mutex tx_mutex_;
   std::deque<TxFrame> tx_queue_;
   std::optional<TxFrame> tx_current_;
+#ifdef JS8CORE_WITH_JS8NEXT
+  struct Js8NextTurn {
+    std::vector<float> samples;
+    std::size_t position;
+    std::int64_t delay;
+    int waiting = 0;
+  };
+  std::optional<Js8NextTurn> js8next_tx_;
+#endif
   TxSettings tx_settings_{};
   tx::Modulator tx_modulator_;
   js8_80::Modulator js8_80_modulator_;

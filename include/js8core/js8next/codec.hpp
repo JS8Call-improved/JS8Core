@@ -38,7 +38,7 @@ class Codec {
   std::array<std::uint32_t, 64> cdf(std::string_view context) const;
 
   // Split UTF-8 `text` into independent fixed-size frames of `k` bytes
-  // (k must be 12 or 14). Throws std::invalid_argument on a bad size.
+  // (k must be 12 or 14). Throws std::invalid_argument on a bad size or UTF-8.
   std::vector<std::vector<std::uint8_t>> pack(std::string_view text,
                                               int k) const;
 

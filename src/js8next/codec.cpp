@@ -755,6 +755,9 @@ struct Codec::Impl {
     const std::uint8_t* data =
         reinterpret_cast<const std::uint8_t*>(text.data());
     const std::size_t size = text.size();
+    if (!valid_utf8(std::span(data, size))) {
+      throw std::invalid_argument("JS8Next text must be UTF-8");
+    }
     const int bits = 8 * k;
 
     std::deque<std::size_t> pending;

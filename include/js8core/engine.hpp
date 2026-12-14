@@ -12,6 +12,7 @@
 
 #include "js8core/audio.hpp"
 #include "js8core/clock.hpp"
+#include "js8core/js8next/receiver.hpp"
 #include "js8core/logger.hpp"
 #include "js8core/network.hpp"
 #include "js8core/protocol/varicode.hpp"
@@ -217,7 +218,8 @@ struct Js880Decoded {
   bool is_final = true;
 };
 
-using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum, Js880Decoded>;
+using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished,
+                             Spectrum, Js880Decoded, js8next::ReceiveEvent>;
 
 }  // namespace events
 
@@ -293,6 +295,10 @@ struct EngineConfig {
   int enhanced_decode_budget_ms = 250;
   // Separate allowance after Tier 2, on the same preemptible worker.
   int deep_decode_budget_ms = 250;
+  // Set a model path to enable JS8Next TX. Set receive to also enable RX
+  // on the shared 12 kHz capture stream.
+  std::string js8next_model_path;
+  std::optional<js8next::ReceiverConfig> js8next_receive;
 };
 
 // Request to encode and transmit a user message.
@@ -314,6 +320,13 @@ struct TxFrameRequest {
   int bits = 0;
   int submode = 0;
   double audio_frequency_hz = 0.0;
+  double tx_delay_s = 0.0;
+};
+
+struct Js8NextTxRequest {
+  std::string text;
+  js8next::Mode mode = js8next::Mode::Normal;
+  double center_hz = 1500.0;
   double tx_delay_s = 0.0;
 };
 
@@ -367,12 +380,13 @@ public:
   // value takes effect at the next captured buffer.
   virtual void set_time_drift_ms(std::int64_t drift_ms) = 0;
   virtual std::int64_t time_drift_ms() const = 0;
-    
+
   virtual bool transmit_js8_80(std::span<const std::uint8_t> payload,
                                double audio_frequency_hz,
                                double tx_delay_s = 0.0) = 0;
   virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
   virtual double js8_80_tx_duration_seconds() const = 0;
+  virtual bool transmit_js8next(Js8NextTxRequest const&) { return false; }
 };
 
 std::unique_ptr<Js8Engine> make_engine(EngineConfig const& config,
