@@ -104,7 +104,7 @@ bool slow_gap(const Codec& codec) {
   return checked && incomplete;
 }
 
-bool overlapping_turns(const Codec& codec) {
+bool overlapping_turns(const Codec& codec, double offset = 10.0) {
   std::vector<std::string> texts{"CQ ALPHA TEST 73", "CQ BRAVO TEST 73"};
   std::vector<float> audio(5000, 0.0f);
   for (std::size_t i = 0; i < texts.size(); ++i) {
@@ -115,7 +115,7 @@ bool overlapping_turns(const Codec& codec) {
       tones.insert(tones.end(), block.begin(), block.end());
     }
     WaveformConfig wave;
-    wave.center_hz = i ? 1510.0 : 1490.0;
+    wave.center_hz = 1500.0 + (i ? offset : -offset);
     wave.amplitude = 0.25;
     const auto samples = waveform(kNormal, tones, wave);
     audio.resize(std::max(audio.size(), samples.size() + 5000), 0.0f);
@@ -123,7 +123,7 @@ bool overlapping_turns(const Codec& codec) {
   }
   ReceiverConfig config;
   config.mode = Mode::Normal;
-  config.search_span_hz = 12;
+  config.search_span_hz = offset + 2;
   config.previews = false;
   Receiver receiver(codec, config);
   auto events = receiver.feed(audio);
@@ -211,6 +211,10 @@ int main() {
   }
   if (!overlapping_turns(codec)) {
     std::fputs("JS8Next overlapping turns failed\n", stderr);
+    return 1;
+  }
+  if (!overlapping_turns(codec, 75.0)) {
+    std::fputs("JS8Next wide-span overlapping turns failed\n", stderr);
     return 1;
   }
 }

@@ -166,8 +166,8 @@ std::vector<Complex> FrontEnd::consume(const std::vector<double>& samples) {
 
 Search::Search(const Profile& profile, double span_hz, double factor)
     : profile_(profile), factor_(factor), span_hz_(span_hz) {
-  if (!(span_hz > 0.0 && span_hz <= 12.0)) {
-    throw std::invalid_argument("JS8Next search span must be in (0, 12] Hz");
+  if (!(span_hz > 0.0 && span_hz <= 120.0)) {
+    throw std::invalid_argument("JS8Next search span must be in (0, 120] Hz");
   }
   const int ns = profile_.symbol_samples(static_cast<int>(kFrontEndRate));
   reference_samples_ = kPreambleSymbols * ns;

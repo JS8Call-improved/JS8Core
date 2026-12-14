@@ -34,8 +34,9 @@ double noise() {
 
 // Synthesize one preamble plus block at a deliberate carrier offset, run it
 // through the front end, and recover the lock from a window around the truth.
-void check_lock(Report& report, const Profile& p, int rate) {
-  const double offset = p.mode == Mode::Slow ? -1.35 : 1.72;
+void check_lock(Report& report, const Profile& p, int rate,
+                double offset = 0.0, double span = 4.0) {
+  if (offset == 0.0) offset = p.mode == Mode::Slow ? -1.35 : 1.72;
   const int pad = rate / 7;
   const auto payload = p.mode == Mode::Slow
                            ? std::vector<std::uint8_t>(14, 0x5a)
@@ -56,7 +57,7 @@ void check_lock(Report& report, const Profile& p, int rate) {
   padded.resize(padded.size() + static_cast<std::size_t>(rate) / 3, 0.0f);
 
   FrontEnd front(rate, 1500.0);
-  Search search(p, 4.0, front.factor());
+  Search search(p, span, front.factor());
   std::vector<std::complex<double>> base;
   const int chunk = rate / 2;
   for (std::size_t i = 0; i < padded.size(); i += static_cast<std::size_t>(chunk)) {
@@ -85,13 +86,13 @@ void check_lock(Report& report, const Profile& p, int rate) {
                    " vs " + std::to_string(offset));
   report.check(lock->metric >= 15.0, label + " lock metric");
   report.check(lock->amp > 0.76 && lock->amp <= 2.6, label + " lock amplitude");
-  const FrequencyExclusion entire_span{-4.1, 4.1};
+  const FrequencyExclusion entire_span{-span - 0.1, span + 0.1};
   const auto excluded = search.scan(
       std::span<const std::complex<double>>(base.data() + from, to - from),
       15.0, std::span(&entire_span, 1));
   report.check(!excluded, label + " excluded band has no lock");
   const FrequencyExclusion other_side{
-      offset > 0 ? -4.0 : 0.0, offset > 0 ? 0.0 : 4.0};
+      offset > 0 ? -span : 0.0, offset > 0 ? 0.0 : span};
   const auto retained = search.scan(
       std::span<const std::complex<double>>(base.data() + from, to - from),
       15.0, std::span(&other_side, 1));
@@ -107,6 +108,8 @@ int main() {
   check_lock(report, kNormal, 12000);
   check_lock(report, kSlow, 12000);
   check_lock(report, kNormal, 48000);
+  check_lock(report, kNormal, 12000, 75.0, 80.0);
+  check_lock(report, kSlow, 12000, -75.0, 80.0);
 
   // The strongest preamble must not hide another frequency when its carrier
   // is excluded. Both turns have the same time and profile.
