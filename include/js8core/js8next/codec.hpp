@@ -47,6 +47,10 @@ class Codec {
   std::optional<UnpackedFrame> unpack(
       std::span<const std::uint8_t> frame) const;
 
+  // Source bytes common to every codeword sharing the first `bits` bits.
+  // The preview is provisional and may end within a UTF-8 scalar.
+  std::string preview(std::span<const std::uint8_t> frame, int bits) const;
+
   // Join frames (already CRC-verified by the caller) into strict UTF-8.
   std::optional<std::string> join(
       std::span<const std::vector<std::uint8_t>> frames) const;

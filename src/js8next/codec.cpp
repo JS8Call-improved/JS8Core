@@ -844,11 +844,18 @@ struct Codec::Impl {
   }
 
   std::optional<UnpackedFrame> unpack(
-      std::span<const std::uint8_t> frame) const {
+      std::span<const std::uint8_t> frame, int prefix_bits = -1) const {
     if (frame.size() != 12 && frame.size() != 14) return std::nullopt;
-    const U256 v = U256::from_be(frame.data(), frame.size());
+    const int bits = static_cast<int>(frame.size()) * 8;
+    const bool preview = prefix_bits >= 0;
+    if (prefix_bits > bits) return std::nullopt;
+    const int tail = preview ? bits - prefix_bits : 0;
+    const U256 mask = detail::pow2(tail).sub_u64(1);
+    U256 v = U256::from_be(frame.data(), frame.size());
+    for (std::size_t i = 0; i < v.limb.size(); ++i) v.limb[i] &= ~mask.limb[i];
+    const U256 last = v.add(mask);
     U256 lo = U256::from_u64(0);
-    U256 hi = detail::pow2(static_cast<int>(frame.size() * 8));
+    U256 hi = detail::pow2(bits);
     std::string ctx;
     std::array<std::uint32_t, 257> escape{};
     for (std::size_t i = 0; i < escape.size(); ++i) {
@@ -856,7 +863,8 @@ struct Codec::Impl {
     }
 
     UnpackedFrame out;
-    for (int guard = 0; guard < 1100; ++guard) {
+    for (int guard = 0; guard < (preview ? 1024 : 1100); ++guard) {
+      if (preview && (v == lo || hi.sub_u64(1) <= last)) return out;
       if (v == lo) return out;
       if (v == hi.sub_u64(1)) {
         if (out.bytes.empty()) return std::nullopt;
@@ -865,11 +873,14 @@ struct Codec::Impl {
       }
       const auto cum = cdf(ctx);
       const int symbol = detail::decode_symbol(v, lo, hi, cum);
+      if (hi <= last) return preview ? std::optional(std::move(out)) : std::nullopt;
       if (symbol == static_cast<int>(kAlphabetSize)) {
         std::span<const std::uint32_t> escape_span(escape);
         const int byte = detail::decode_range(v, lo, hi, escape_span);
-        if (byte < 0 || byte > 255) return std::nullopt;
-        if (alphabet_index(static_cast<char>(byte)) >= 0) return std::nullopt;
+        if (hi <= last || byte < 0 || byte > 255 ||
+            alphabet_index(static_cast<char>(byte)) >= 0) {
+          return preview ? std::optional(std::move(out)) : std::nullopt;
+        }
         out.bytes.push_back(static_cast<std::uint8_t>(byte));
         ctx += '~';
       } else {
@@ -878,7 +889,7 @@ struct Codec::Impl {
       }
       if (ctx.size() > 48) ctx.erase(0, ctx.size() - 48);
     }
-    return std::nullopt;
+    return preview ? std::optional(std::move(out)) : std::nullopt;
   }
 };
 
@@ -978,6 +989,13 @@ std::optional<UnpackedFrame> Codec::unpack(
     std::span<const std::uint8_t> frame) const {
   if (!impl_) return std::nullopt;
   return impl_->unpack(frame);
+}
+
+std::string Codec::preview(std::span<const std::uint8_t> frame, int bits) const {
+  if (!impl_ || bits < 0) return {};
+  const auto decoded = impl_->unpack(frame, bits);
+  return decoded ? std::string(decoded->bytes.begin(), decoded->bytes.end())
+                 : std::string{};
 }
 
 std::optional<std::string> Codec::join(

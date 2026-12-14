@@ -74,6 +74,8 @@ if(JS8CORE_WITH_JS8NEXT)
     src/js8next/fec.cpp
     src/js8next/frontend.cpp
     src/js8next/modulator.cpp
+    src/js8next/receiver.cpp
+    src/js8next/tracker.cpp
     src/js8next/wire.cpp
   )
 endif()
@@ -174,9 +176,14 @@ if(JS8CORE_WITH_JS8NEXT)
   target_include_directories(js8next-codec-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
   target_link_libraries(js8next-codec-test PRIVATE js8core)
+  add_executable(js8next-receiver-test EXCLUDE_FROM_ALL tools/js8next_receiver_test.cpp)
+  target_compile_definitions(js8next-receiver-test PRIVATE
+    JS8NEXT_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js8next/js8next_model.bin")
+  target_link_libraries(js8next-receiver-test PRIVATE js8core)
   if(BUILD_TESTING)
     add_test(NAME js8next-codec COMMAND js8next-codec-test)
     set_tests_properties(js8next-codec PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME js8next-receiver COMMAND js8next-receiver-test)
   endif()
 endif()
 

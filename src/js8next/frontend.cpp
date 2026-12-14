@@ -223,11 +223,9 @@ std::optional<Lock> Search::scan(std::span<const Complex> x,
   const int m = static_cast<int>(x.size()) - h + 1;
   if (m <= 0 || static_cast<int>(x.size()) > fft_size_) return std::nullopt;
 
-  std::vector<double> prefix(static_cast<std::size_t>(m) + 1, 0.0);
-  std::vector<double> power(x.size());
+  std::vector<double> prefix(x.size() + 1, 0.0);
   for (std::size_t i = 0; i < x.size(); ++i) {
-    power[i] = std::norm(x[i]);
-    prefix[i + 1] = prefix[i] + power[i];
+    prefix[i + 1] = prefix[i] + std::norm(x[i]);
   }
   std::vector<double> inv(static_cast<std::size_t>(m));
   double maximum = 0.0;
@@ -292,7 +290,7 @@ std::optional<Lock> Search::scan(std::span<const Complex> x,
     for (int i = 0; i < h; ++i) {
       sum += z[static_cast<std::size_t>(i)] * phasor;
       phasor *= step;
-      if ((i & 1023) == 1023) {
+      if ((i & 1023) == 1023 && i + 1 < h) {
         phasor = std::polar(
             1.0, -2.0 * std::numbers::pi * candidate *
                      time_[static_cast<std::size_t>(i + 1)]);
@@ -343,7 +341,7 @@ std::optional<Lock> Search::scan(std::span<const Complex> x,
   for (int i = 0; i < h; ++i) {
     y[static_cast<std::size_t>(i)] = z[static_cast<std::size_t>(i)] * phasor;
     phasor *= step;
-    if ((i & 1023) == 1023) {
+    if ((i & 1023) == 1023 && i + 1 < h) {
       phasor = std::polar(
           1.0, -2.0 * std::numbers::pi * freq *
                    time_[static_cast<std::size_t>(i + 1)]);

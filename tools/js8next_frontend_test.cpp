@@ -100,7 +100,7 @@ int main() {
   {
     FrontEnd front(12000, 1500.0);
     Search search(kNormal, 4.0, front.factor());
-    std::vector<float> audio(12000 * 2);
+    std::vector<float> audio(12000 * 4);
     for (float& sample : audio) sample = static_cast<float>(0.01 * noise());
     std::vector<std::complex<double>> base;
     for (std::size_t i = 0; i < audio.size(); i += 6000) {
@@ -108,7 +108,6 @@ int main() {
           std::span<const float>(audio.data() + i, std::min<std::size_t>(6000, audio.size() - i)));
       base.insert(base.end(), part.begin(), part.end());
     }
-    const int h = search.reference_samples();
     const auto hit = search.scan(std::span<const std::complex<double>>(base),
                                  18.5);
     report.check(!hit.has_value(), "noise does not lock");

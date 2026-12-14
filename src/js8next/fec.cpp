@@ -182,7 +182,7 @@ class BeamDecoder::Impl {
   int slots() const { return i_; }
 
  private:
-  const Profile& profile_;
+  const Profile profile_;
   std::uint16_t seq_;
   int tones_;
   int bytes_;
@@ -197,7 +197,8 @@ class BeamDecoder::Impl {
 BeamDecoder::BeamDecoder(const Profile& profile, std::uint16_t seq,
                          int list_size)
     : impl_(nullptr) {
-  if (profile.tones != 16 && profile.tones != 32) {
+  if (!((profile.tones == 16 && profile.payload_bytes == 12) ||
+        (profile.tones == 32 && profile.payload_bytes == 14))) {
     throw std::invalid_argument("JS8Next decoder needs a 16 or 32 tone profile");
   }
   if (list_size < 1 || list_size > 65536) {
@@ -346,7 +347,7 @@ class SlowList {
 std::optional<std::vector<std::uint8_t>> slow_list(
     const Profile& profile, std::uint16_t seq, int width,
     std::span<const double> likelihoods) {
-  if (profile.tones != 32) {
+  if (profile.tones != 32 || profile.payload_bytes != 14) {
     throw std::invalid_argument("JS8Next slow list needs the Slow profile");
   }
   if (width < 1 || width > 524288) {
