@@ -19,9 +19,15 @@ copy in this directory) and call `Js8Engine::transmit_js8next()` with a UTF-8
 message and a Normal or Slow profile. A turn starts independently of the JS8
 slot clock and uses the same audio output and rig PTT as JS8.
 
-To listen on the shared capture stream, set `EngineConfig::js8next_receive`
-with the tuned audio center. Leave `ReceiverConfig::mode` empty to search
-both profiles. The engine emits `js8next::ReceiveEvent` through `on_event`.
+To listen on the shared capture stream, set `EngineConfig::js8next_receive`.
+The engine searches the receive range (200–2500 Hz by default); use
+`Js8Engine::set_rx_search()` to change the range and marker. Leave
+`ReceiverConfig::mode` empty to search both profiles. Standalone receivers
+can set `ReceiverConfig::band` for passband search, or omit it for a narrow
+search around `center_hz`.
+
+The engine emits `js8next::ReceiveEvent` through `on_event`. Use `turn_id` to
+associate events for a turn and `audio_frequency_hz` for its measured center.
 `Message` carries complete UTF-8 text. `Draft` is provisional, and `Checked`
 and `Draft` carry fragment bytes that may end within a UTF-8 character.
 

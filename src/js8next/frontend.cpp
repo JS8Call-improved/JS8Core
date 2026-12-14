@@ -7,7 +7,13 @@
 #include <stdexcept>
 #include <vector>
 
+// Acquisition performs many transforms of the same four sizes. Give it a
+// local plan cache without changing PocketFFT's configuration elsewhere.
+#define POCKETFFT_NAMESPACE js8next_pocketfft
+#define POCKETFFT_CACHE_SIZE 8
 #include "pocketfft/pocketfft_hdronly.h"
+#undef POCKETFFT_CACHE_SIZE
+#undef POCKETFFT_NAMESPACE
 
 namespace js8core::js8next {
 namespace {
@@ -17,9 +23,9 @@ using Complex = std::complex<double>;
 void fft(std::vector<Complex>& data, bool forward) {
   const auto size = data.size();
   if (size == 0) return;
-  pocketfft::shape_t shape{size};
-  pocketfft::stride_t stride{static_cast<std::ptrdiff_t>(sizeof(Complex))};
-  pocketfft::c2c<double>(shape, stride, stride, {0}, forward, data.data(),
+  js8next_pocketfft::shape_t shape{size};
+  js8next_pocketfft::stride_t stride{static_cast<std::ptrdiff_t>(sizeof(Complex))};
+  js8next_pocketfft::c2c<double>(shape, stride, stride, {0}, forward, data.data(),
                          data.data(), forward ? 1.0 : 1.0 / static_cast<double>(size),
                          1);
 }
@@ -166,8 +172,8 @@ std::vector<Complex> FrontEnd::consume(const std::vector<double>& samples) {
 
 Search::Search(const Profile& profile, double span_hz, double factor)
     : profile_(profile), factor_(factor), span_hz_(span_hz) {
-  if (!(span_hz > 0.0 && span_hz <= 120.0)) {
-    throw std::invalid_argument("JS8Next search span must be in (0, 120] Hz");
+  if (!(span_hz > 0.0 && span_hz <= 150.0)) {
+    throw std::invalid_argument("JS8Next search span must be in (0, 150] Hz");
   }
   const int ns = profile_.symbol_samples(static_cast<int>(kFrontEndRate));
   reference_samples_ = kPreambleSymbols * ns;
@@ -232,6 +238,41 @@ std::optional<Lock> Search::scan(
     energy = static_cast<double>(h) * factor_ / std::max(energy, floor_energy);
   }
 
+  // For wide searches, correlate on a sparse time grid first. Mixing each
+  // window by the conjugate preamble makes a matching carrier a single FFT
+  // peak. The fine search below still tests every sample and verifies the
+  // peak with the original noise and interference gates.
+  std::vector<bool> shortlist(static_cast<std::size_t>(shift_count_), true);
+  if (span_hz_ > 12.0) {
+    const int coarse_size = 2 * h;
+    std::vector<Complex> coarse(coarse_size);
+    std::vector<double> peaks(coarse_size);
+    const auto scan_start = [&](int start) {
+      for (int i = 0; i < h; ++i) coarse[i] = x[start + i] * std::conj(reference_[i]);
+      std::fill(coarse.begin() + h, coarse.end(), Complex{});
+      fft(coarse, true);
+      const double scale = inv[start] / h;
+      for (int bin = 0; bin < coarse_size; ++bin) {
+        peaks[bin] = std::max(peaks[bin], std::norm(coarse[bin]) * scale);
+      }
+    };
+    constexpr int step = 4;
+    for (int start = 0; start < m; start += step) scan_start(start);
+    if ((m - 1) % step != 0) scan_start(m - 1);
+    bool any = false;
+    for (int row = 0; row < shift_count_; ++row) {
+      const int bin = static_cast<int>(std::lround(
+          shifts_[row] * bin_hz_ * coarse_size / kFrontEndRate));
+      double nearby = 0;
+      for (int shift = -1; shift <= 1; ++shift) {
+        nearby = std::max(nearby, peaks[(coarse_size + bin + shift) % coarse_size]);
+      }
+      shortlist[row] = nearby >= threshold * 0.55;
+      any |= shortlist[row];
+    }
+    if (!any) return std::nullopt;
+  }
+
   std::vector<Complex> spectrum(static_cast<std::size_t>(fft_size_),
                                 Complex{0.0, 0.0});
   std::copy(x.begin(), x.end(), spectrum.begin());
@@ -242,6 +283,7 @@ std::optional<Lock> Search::scan(
   int best_pos = 0;
   double best_stat = -1.0;
   for (int row = 0; row < shift_count_; ++row) {
+    if (!shortlist[row]) continue;
     const double row_hz = shifts_[static_cast<std::size_t>(row)] * bin_hz_;
     if (std::any_of(excluded.begin(), excluded.end(),
                     [row_hz](const FrequencyExclusion& interval) {

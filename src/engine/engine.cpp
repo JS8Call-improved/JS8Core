@@ -294,6 +294,12 @@ class Js8EngineImpl final : public Js8Engine {
     }
     if (config_.js8next_receive) {
       config_.js8next_receive->sample_rate = kCaptureRate;
+      if (!config_.js8next_receive->band) {
+        config_.js8next_receive->band = js8next::ReceiveBand{
+            static_cast<double>(ring_.params.nfa), static_cast<double>(ring_.params.nfb)};
+      }
+      js8next_band_ = *config_.js8next_receive->band;
+      js8next_marker_hz_ = config_.js8next_receive->center_hz;
       js8next_receiver_.emplace(js8next_codec_, *config_.js8next_receive);
       js8next_thread_ = std::thread([this] { js8next_loop(); });
     }
@@ -1029,6 +1035,22 @@ class Js8EngineImpl final : public Js8Engine {
 
   std::int64_t time_drift_ms() const override { return time_drift_ms_.load(); }
 
+  void set_rx_search(int lower_hz, int upper_hz, int preferred_hz) override {
+    std::lock_guard lock(capture_mutex_);
+    constexpr int nyquist_hz = kCaptureRate / 2;
+    ring_.params.nfa = std::clamp(lower_hz, 0, nyquist_hz);
+    ring_.params.nfb = std::clamp(upper_hz, ring_.params.nfa, nyquist_hz);
+    ring_.params.nfqso = std::clamp(preferred_hz, 0, nyquist_hz);
+#ifdef JS8CORE_WITH_JS8NEXT
+    if (config_.js8next_receive) {
+      std::lock_guard rx_lock(js8next_rx_mutex_);
+      js8next_band_ = {static_cast<double>(ring_.params.nfa),
+                       static_cast<double>(ring_.params.nfb)};
+      js8next_marker_hz_ = ring_.params.nfqso;
+    }
+#endif
+  }
+
  private:
   struct TxFrame {
     std::array<int, protocol::kJs8NumSymbols> tones{};
@@ -1288,6 +1310,8 @@ class Js8EngineImpl final : public Js8Engine {
     std::uint64_t stream = 1;  // The constructor prepares the first receiver.
     for (;;) {
       std::uint64_t session, epoch, next_stream;
+      js8next::ReceiveBand band;
+      double marker;
       std::vector<float> samples;
       {
         std::unique_lock lock(js8next_rx_mutex_);
@@ -1296,6 +1320,8 @@ class Js8EngineImpl final : public Js8Engine {
         session = js8next_rx_session_;
         epoch = js8next_rx_epoch_;
         next_stream = js8next_stream_;
+        band = js8next_band_;
+        marker = js8next_marker_hz_;
         samples = std::move(js8next_audio_.front());
         js8next_audio_.pop_front();
         js8next_pending_samples_ -= samples.size();
@@ -1308,9 +1334,13 @@ class Js8EngineImpl final : public Js8Engine {
         {
           std::lock_guard lock(js8next_codec_mutex_);
           if (stream != next_stream || !js8next_receiver_) {
-            js8next_receiver_.emplace(js8next_codec_, *config_.js8next_receive);
+            auto receive = *config_.js8next_receive;
+            receive.band = band;
+            receive.center_hz = marker;
+            js8next_receiver_.emplace(js8next_codec_, receive);
             stream = next_stream;
           }
+          js8next_receiver_->set_band(band, marker);
           events = js8next_receiver_->feed(samples);
         }
         for (auto& event : events) emit_event(std::move(event), session, epoch);
@@ -2437,6 +2467,8 @@ class Js8EngineImpl final : public Js8Engine {
   std::uint64_t js8next_rx_epoch_ = 0;
   std::uint64_t js8next_stream_ = 0;
   bool js8next_stopping_ = false;
+  js8next::ReceiveBand js8next_band_{};
+  double js8next_marker_hz_ = 1500.0;
 #endif
 
   // Transmit state.

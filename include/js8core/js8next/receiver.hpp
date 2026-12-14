@@ -12,6 +12,11 @@
 
 namespace js8core::js8next {
 
+struct ReceiveBand {
+  double lower_hz;
+  double upper_hz;
+};
+
 struct ReceiverConfig {
   int sample_rate = 12000;
   double center_hz = 1500.0;
@@ -24,6 +29,9 @@ struct ReceiverConfig {
   bool slow_recovery = true;
   // Maximum simultaneous preamble locks across both profiles.
   int max_sessions = 8;
+  // When set, search signal centers throughout this audio band. center_hz
+  // remains the reference for frequency_offset_hz.
+  std::optional<ReceiveBand> band;
 };
 
 struct ReceiveEvent {
@@ -55,6 +63,9 @@ class Receiver {
   Receiver& operator=(Receiver&&) noexcept;
 
   std::vector<ReceiveEvent> feed(std::span<const float> mono);
+  // Change the searched audio band between feed calls. The marker is used
+  // for the reported frequency offset and does not reset acquisition.
+  void set_band(ReceiveBand band, double marker_hz);
   // Drain the FIR and report any incomplete turn. Subsequent calls return
   // no events; feeding audio again requires a new receiver.
   std::vector<ReceiveEvent> finish();

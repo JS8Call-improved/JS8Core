@@ -5,8 +5,10 @@
 #include <cmath>
 #include <complex>
 #include <deque>
+#include <iterator>
 #include <numbers>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include "js8core/js8next/fec.hpp"
@@ -288,19 +290,129 @@ class Receiver::Impl {
  public:
   Impl(Codec codec, ReceiverConfig config)
       : codec(std::move(codec)), config(config),
-        front(config.sample_rate, config.center_hz) {
+        front(config.sample_rate, config.band ? config.sample_rate / 4.0 : config.center_hz),
+        wide(config.band.has_value()) {
     if (!this->codec.valid() || config.list_size < 64 || config.list_size > 32768 ||
+        (config.mode && *config.mode != Mode::Normal && *config.mode != Mode::Slow) ||
         config.max_sessions < 1 || config.max_sessions > 64 ||
         !std::isfinite(config.sync_threshold) || config.sync_threshold <= 0.0 ||
         !std::isfinite(config.draft_threshold) || config.draft_threshold <= 0.0) {
       throw std::invalid_argument("Invalid JS8Next receiver configuration");
+    }
+    if (wide) {
+      set_band(*config.band, config.center_hz);
+      return;
     }
     for (const Profile* profile : {&kNormal, &kSlow}) {
       if (!config.mode || *config.mode == profile->mode) {
         channels.emplace_back(*profile, config.search_span_hz, front.factor());
       }
     }
-    if (channels.empty()) throw std::invalid_argument("Invalid JS8Next mode");
+  }
+
+  void set_band(ReceiveBand band, double marker) {
+    if (!wide || !std::isfinite(band.lower_hz) || !std::isfinite(band.upper_hz) ||
+        band.lower_hz > band.upper_hz || !std::isfinite(marker)) {
+      throw std::invalid_argument("Invalid JS8Next receive band");
+    }
+    config.center_hz = marker;
+    if (band.lower_hz == config.band->lower_hz && band.upper_hz == config.band->upper_hz &&
+        initialized_band) return;
+
+    constexpr double step = 180.0;
+    const double minimum = 60.0;
+    const double nyquist = config.sample_rate / 2.0;
+    const double lower = std::max(band.lower_hz, minimum);
+    const double upper = std::min(band.upper_hz, nyquist - minimum);
+    std::vector<std::unique_ptr<Impl>> updated;
+    for (double edge = minimum; edge <= upper; edge += step) {
+      const double right = std::min(edge + step, nyquist - minimum);
+      if (right < lower) continue;
+      const double center = std::clamp(edge + step / 2, 201.0, nyquist - 201.0);
+      const auto old = std::find_if(tiles.begin(), tiles.end(), [edge](const auto& tile) {
+        return tile && tile->tile_edge == edge;
+      });
+      std::unique_ptr<Impl> tile;
+      if (old != tiles.end()) {
+        tile = std::move(*old);
+      } else {
+        auto local = config;
+        local.band.reset();
+        local.center_hz = center;
+        local.search_span_hz = std::min(150.0, std::max(center - edge, right - center) + 2.0);
+        tile = std::make_unique<Impl>(codec, local);
+        tile->parent = this;
+        tile->tile_edge = edge;
+        tile->time_offset = static_cast<double>(samples_received) / config.sample_rate;
+      }
+      const bool include_right = right >= upper;
+      tile->owned = ReceiveBand{std::max(edge, lower),
+                               include_right ? upper : std::nextafter(right, edge)};
+      for (auto& channel : tile->channels) {
+        std::erase_if(channel.sessions, [&](const auto& session) {
+          if (tile->owns(center + session->lock.freq)) return false;
+          publish(*tile, session->event(Kind::Incomplete), retired_events);
+          return true;
+        });
+      }
+      updated.push_back(std::move(tile));
+      if (include_right) break;
+    }
+    for (auto& tile : tiles) {
+      if (!tile) continue;
+      for (auto& channel : tile->channels) {
+        for (const auto& session : channel.sessions) {
+          publish(*tile, session->event(Kind::Incomplete), retired_events);
+        }
+      }
+      for (auto& event : tile->retired_events) publish(*tile, std::move(event), retired_events);
+    }
+    tiles = std::move(updated);
+    config.band = band;
+    initialized_band = true;
+  }
+
+  void publish(Impl& tile, ReceiveEvent event, std::vector<ReceiveEvent>& events) {
+    if (event.kind == Kind::Sync) tile.turn_ids[event.turn_id] = next_turn_id++;
+    const auto id = tile.turn_ids.find(event.turn_id);
+    if (id == tile.turn_ids.end()) return;
+    event.turn_id = id->second;
+    if (event.kind == Kind::Message || event.kind == Kind::Incomplete) tile.turn_ids.erase(id);
+    event.seconds += tile.time_offset;
+    event.frequency_offset_hz = event.audio_frequency_hz - config.center_hz;
+    events.push_back(std::move(event));
+  }
+
+  bool owns(double frequency) const {
+    return !owned || (frequency >= owned->lower_hz && frequency <= owned->upper_hz);
+  }
+
+  std::vector<FrequencyExclusion> band_exclusions(const Search& search) const {
+    if (!owned) return {};
+    // Retain a coarse FFT bin on either side so the frequency refinement can
+    // recover signals whose centers are just inside the tile.
+    const double guard = search.bin_hz();
+    return {{-config.search_span_hz - 1, owned->lower_hz - config.center_hz - guard},
+            {owned->upper_hz - config.center_hz + guard, config.search_span_hz + 1}};
+  }
+
+  void feed(std::span<const float> samples, bool final, std::vector<ReceiveEvent>& events) {
+    if (!wide) {
+      process(front.process(samples), final, events);
+      events.insert(events.end(), std::make_move_iterator(retired_events.begin()),
+                    std::make_move_iterator(retired_events.end()));
+      retired_events.clear();
+      return;
+    }
+    events.insert(events.end(), std::make_move_iterator(retired_events.begin()),
+                  std::make_move_iterator(retired_events.end()));
+    retired_events.clear();
+    for (auto& tile : tiles) {
+      std::vector<ReceiveEvent> received;
+      tile->feed(samples, final, received);
+      for (auto& event : received) publish(*tile, std::move(event), events);
+    }
+    samples_received += samples.size();
   }
 
   std::span<const Sample> window(Position pos, Position size) const {
@@ -309,11 +421,53 @@ class Receiver::Impl {
 
   void acquire(Channel& channel, Position start, Lock lock,
                std::vector<ReceiveEvent>& events) {
+    const double sync_time = (start + channel.search.reference_samples() - front.delay()) /
+                             kFrontEndRate;
+    if (parent && !parent->reserve_session(*this, channel.profile.mode,
+          config.center_hz + lock.freq, start / kFrontEndRate + time_offset, lock.metric)) {
+      return;
+    }
     channel.sessions.push_back(std::make_unique<Session>(
         channel.profile, start, lock, config.list_size, next_turn_id++, config.center_hz));
     auto event = channel.sessions.back()->event(Kind::Sync, {}, lock.metric);
-    event.seconds = (start + channel.search.reference_samples() - front.delay()) / kFrontEndRate;
+    event.seconds = sync_time;
     events.push_back(std::move(event));
+  }
+
+  bool reserve_session(const Impl& source, Mode mode, double frequency, double start,
+                       double score) {
+    std::size_t count = 0;
+    Impl* owner = nullptr;
+    Channel* weakest_channel = nullptr;
+    std::size_t weakest_index = 0;
+    double weakest_score = score / 1.3;
+    for (auto& tile : tiles) {
+      for (auto& channel : tile->channels) {
+        count += channel.sessions.size();
+        for (std::size_t i = 0; i < channel.sessions.size(); ++i) {
+          const auto& session = *channel.sessions[i];
+          // The neighboring filters can estimate slightly different centers
+          // for a signal right on a tile boundary.
+          if (tile.get() != &source && channel.profile.mode == mode &&
+              std::abs(session.start / kFrontEndRate + tile->time_offset - start) < 0.02 &&
+              std::abs(tile->config.center_hz + session.lock.freq - frequency) < 0.5) {
+            return false;
+          }
+          if (!session.has_check && session.lock.metric < weakest_score) {
+            weakest_score = session.lock.metric;
+            owner = tile.get();
+            weakest_channel = &channel;
+            weakest_index = i;
+          }
+        }
+      }
+    }
+    if (count < static_cast<std::size_t>(config.max_sessions)) return true;
+    if (!weakest_channel) return false;
+    auto& sessions = weakest_channel->sessions;
+    owner->retired_events.push_back(sessions[weakest_index]->event(Kind::Incomplete));
+    sessions.erase(sessions.begin() + weakest_index);
+    return true;
   }
 
   void search(Channel& channel, Position end, bool final,
@@ -323,7 +477,7 @@ class Receiver::Impl {
       const Position count = std::min(end - channel.cursor - history, kSearchWindow);
       if (count < kSearchWindow && !final) break;
       const Position from = channel.cursor;
-      std::vector<FrequencyExclusion> excluded;
+      auto excluded = band_exclusions(channel.search);
       for (const auto& other : channels) {
         for (const auto& session : other.sessions) {
           // Only suppress an overlapping signal, not another station using
@@ -343,7 +497,7 @@ class Receiver::Impl {
                                               config.sync_threshold, excluded);
         if (!lock || lock->pos >= kSearchStride) break;
         const Position start = from + lock->pos;
-        acquire(channel, start, *lock, events);
+        if (owns(config.center_hz + lock->freq)) acquire(channel, start, *lock, events);
         excluded.push_back({lock->freq - channel.profile.baud(),
                             lock->freq + channel.profile.baud()});
       }
@@ -365,7 +519,7 @@ class Receiver::Impl {
             const Position count = std::min(end - current->watch - history, kSearchWindow);
             if (count < kSearchWindow && !final) break;
             const Position from = current->watch;
-            std::vector<FrequencyExclusion> excluded;
+            auto excluded = band_exclusions(channel.search);
             for (const auto& other : channels) {
               for (const auto& candidate : other.sessions) {
                 if (candidate.get() == current) continue;
@@ -377,6 +531,7 @@ class Receiver::Impl {
                 std::max(18.5, 1.3 * current->lock.metric), excluded);
             current->watch += std::min(count, kSearchStride);
             if (!hit || hit->pos >= kSearchStride ||
+                !owns(config.center_hz + hit->freq) ||
                 std::abs(hit->freq - current->lock.freq) > channel.profile.baud()) {
               continue;
             }
@@ -435,6 +590,16 @@ class Receiver::Impl {
   Position base = 0;
   std::uint64_t next_turn_id = 1;
   bool finished = false;
+  bool wide;
+  bool initialized_band = false;
+  std::optional<ReceiveBand> owned;
+  double tile_edge = 0;
+  double time_offset = 0;
+  std::uint64_t samples_received = 0;
+  std::vector<std::unique_ptr<Impl>> tiles;
+  std::unordered_map<std::uint64_t, std::uint64_t> turn_ids;
+  Impl* parent = nullptr;
+  std::vector<ReceiveEvent> retired_events;
 };
 
 Receiver::Receiver(Codec codec, ReceiverConfig config)
@@ -442,6 +607,11 @@ Receiver::Receiver(Codec codec, ReceiverConfig config)
 Receiver::~Receiver() = default;
 Receiver::Receiver(Receiver&&) noexcept = default;
 Receiver& Receiver::operator=(Receiver&&) noexcept = default;
+
+void Receiver::set_band(ReceiveBand band, double marker_hz) {
+  if (!impl_ || impl_->finished) throw std::logic_error("JS8Next receiver already finished");
+  impl_->set_band(band, marker_hz);
+}
 
 std::vector<ReceiveEvent> Receiver::feed(std::span<const float> mono) {
   if (!impl_ || impl_->finished) throw std::logic_error("JS8Next receiver already finished");
@@ -451,7 +621,7 @@ std::vector<ReceiveEvent> Receiver::feed(std::span<const float> mono) {
   std::vector<ReceiveEvent> events;
   while (!mono.empty()) {
     const auto count = std::min(mono.size(), static_cast<std::size_t>(impl_->config.sample_rate / 2));
-    impl_->process(impl_->front.process(mono.first(count)), false, events);
+    impl_->feed(mono.first(count), false, events);
     mono = mono.subspan(count);
   }
   return events;
@@ -462,7 +632,7 @@ std::vector<ReceiveEvent> Receiver::finish() {
   impl_->finished = true;
   std::vector<ReceiveEvent> events;
   const std::vector<float> padding((impl_->front.delay() + 3) * impl_->front.decimation());
-  impl_->process(impl_->front.process(padding), true, events);
+  impl_->feed(padding, true, events);
   return events;
 }
 

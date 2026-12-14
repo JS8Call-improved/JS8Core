@@ -387,6 +387,11 @@ public:
   virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
   virtual double js8_80_tx_duration_seconds() const = 0;
   virtual bool transmit_js8next(Js8NextTxRequest const&) { return false; }
+
+  // Update the search band and preferred audio offset together, in Hz. The
+  // next scheduled decode and its recovery passes use the new settings.
+  virtual void set_rx_search(int lower_hz, int upper_hz,
+                             int preferred_hz) = 0;
 };
 
 std::unique_ptr<Js8Engine> make_engine(EngineConfig const& config,

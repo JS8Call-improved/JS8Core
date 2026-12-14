@@ -45,7 +45,9 @@ bool engine_loopback(const std::string& text) {
     const auto* received = std::get_if<ReceiveEvent>(&event);
     if (received && received->kind == ReceiveEvent::Kind::Message) {
       std::lock_guard lock(mutex);
-      message = received->text;
+      if (std::abs(received->audio_frequency_hz - 2310.0) < 0.1) {
+        message = received->text;
+      }
       cv.notify_one();
     }
   };
@@ -54,7 +56,8 @@ bool engine_loopback(const std::string& text) {
   auto engine = make_engine(config, std::move(callbacks), deps);
   if (!engine->start()) return false;
   engine->set_submodes(0);
-  if (!engine->transmit_js8next({text, js8next::Mode::Normal, 1500.0, 0.05})) return false;
+  engine->set_rx_search(200, 2500, 900);
+  if (!engine->transmit_js8next({text, js8next::Mode::Normal, 2310.0, 0.05})) return false;
   AudioFormat format;
   format.sample_rate = 12000;
   format.channels = 1;
@@ -68,7 +71,7 @@ bool engine_loopback(const std::string& text) {
   engine->stop_transmit();
   if (!engine->submit_capture({std::as_bytes(std::span(samples)), format, {}})) return false;
   std::unique_lock lock(mutex);
-  return cv.wait_for(lock, std::chrono::seconds(5), [&] { return message.has_value(); }) &&
+  return cv.wait_for(lock, std::chrono::seconds(15), [&] { return message.has_value(); }) &&
          *message == text;
 }
 
@@ -104,34 +107,52 @@ bool slow_gap(const Codec& codec) {
   return checked && incomplete;
 }
 
-bool overlapping_turns(const Codec& codec, double offset = 10.0) {
+bool overlapping_turns(const Codec& codec, double offset = 10.0,
+                       bool passband = false) {
   std::vector<std::string> texts{"CQ ALPHA TEST 73", "CQ BRAVO TEST 73"};
   std::vector<float> audio(5000, 0.0f);
   for (std::size_t i = 0; i < texts.size(); ++i) {
-    const auto payloads = codec.pack(texts[i], kNormal.payload_bytes);
-    std::vector<int> tones(kNormal.preamble.begin(), kNormal.preamble.end());
+    const auto& profile = passband && i ? kSlow : kNormal;
+    const auto payloads = codec.pack(texts[i], profile.payload_bytes);
+    std::vector<int> tones(profile.preamble.begin(), profile.preamble.end());
     for (std::size_t j = 0; j < payloads.size(); ++j) {
-      const auto block = block_tones(kNormal, static_cast<std::uint16_t>(j), payloads[j]);
+      const auto block = block_tones(profile, static_cast<std::uint16_t>(j), payloads[j]);
       tones.insert(tones.end(), block.begin(), block.end());
     }
     WaveformConfig wave;
-    wave.center_hz = 1500.0 + (i ? offset : -offset);
+    wave.center_hz = passband ? (i ? 2400.0 : 240.0) : 1500.0 + (i ? offset : -offset);
     wave.amplitude = 0.25;
-    const auto samples = waveform(kNormal, tones, wave);
+    const auto samples = waveform(profile, tones, wave);
     audio.resize(std::max(audio.size(), samples.size() + 5000), 0.0f);
     for (std::size_t j = 0; j < samples.size(); ++j) audio[j + 5000] += samples[j];
   }
   ReceiverConfig config;
-  config.mode = Mode::Normal;
+  if (passband) config.band = ReceiveBand{200, 2500};
+  else config.mode = Mode::Normal;
   config.search_span_hz = offset + 2;
   config.previews = false;
   Receiver receiver(codec, config);
-  auto events = receiver.feed(audio);
+  const auto first = std::span<const float>(audio).first(
+      passband ? std::min<std::size_t>(audio.size(), 20 * 12000) : audio.size() / 2);
+  auto events = receiver.feed(first);
+  if (passband) receiver.set_band({210, 2490}, 1900);
+  auto rest = receiver.feed(std::span<const float>(audio).subspan(first.size()));
+  events.insert(events.end(), rest.begin(), rest.end());
   auto tail = receiver.finish();
   events.insert(events.end(), tail.begin(), tail.end());
   std::vector<std::string> messages;
   for (const auto& event : events) {
-    if (event.kind == ReceiveEvent::Kind::Message) messages.push_back(event.text);
+    if (event.kind != ReceiveEvent::Kind::Message) continue;
+    if (passband) {
+      const bool slow = event.mode == Mode::Slow;
+      const double center = slow ? 2400.0 : 240.0;
+      const double marker = slow ? 1900.0 : 1500.0;
+      if (std::abs(event.audio_frequency_hz - center) > 0.1 ||
+          std::abs(event.frequency_offset_hz - (center - marker)) > 0.1) {
+        return false;
+      }
+    }
+    messages.push_back(event.text);
   }
   std::sort(messages.begin(), messages.end());
   std::sort(texts.begin(), texts.end());
@@ -215,6 +236,10 @@ int main() {
   }
   if (!overlapping_turns(codec, 75.0)) {
     std::fputs("JS8Next wide-span overlapping turns failed\n", stderr);
+    return 1;
+  }
+  if (!overlapping_turns(codec, 0.0, true)) {
+    std::fputs("JS8Next passband overlapping turns failed\n", stderr);
     return 1;
   }
 }
