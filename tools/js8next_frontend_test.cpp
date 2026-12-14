@@ -85,6 +85,18 @@ void check_lock(Report& report, const Profile& p, int rate) {
                    " vs " + std::to_string(offset));
   report.check(lock->metric >= 15.0, label + " lock metric");
   report.check(lock->amp > 0.76 && lock->amp <= 2.6, label + " lock amplitude");
+  const FrequencyExclusion entire_span{-4.1, 4.1};
+  const auto excluded = search.scan(
+      std::span<const std::complex<double>>(base.data() + from, to - from),
+      15.0, std::span(&entire_span, 1));
+  report.check(!excluded, label + " excluded band has no lock");
+  const FrequencyExclusion other_side{
+      offset > 0 ? -4.0 : 0.0, offset > 0 ? 0.0 : 4.0};
+  const auto retained = search.scan(
+      std::span<const std::complex<double>>(base.data() + from, to - from),
+      15.0, std::span(&other_side, 1));
+  report.check(retained && std::abs(retained->freq - offset) < 0.04,
+               label + " exclusion retains other frequencies");
 }
 
 }  // namespace
@@ -95,6 +107,37 @@ int main() {
   check_lock(report, kNormal, 12000);
   check_lock(report, kSlow, 12000);
   check_lock(report, kNormal, 48000);
+
+  // The strongest preamble must not hide another frequency when its carrier
+  // is excluded. Both turns have the same time and profile.
+  {
+    std::vector<int> preamble(kNormal.preamble.begin(), kNormal.preamble.end());
+    WaveformConfig first;
+    first.center_hz = 1497.0;
+    first.amplitude = 0.35;
+    WaveformConfig second = first;
+    second.center_hz = 1503.0;
+    second.amplitude = 0.30;
+    auto a = waveform(kNormal, preamble, first);
+    auto b = waveform(kNormal, preamble, second);
+    std::vector<float> audio(12000, 0.0f);
+    for (std::size_t i = 0; i < a.size(); ++i) audio.push_back(a[i] + b[i]);
+    audio.resize(audio.size() + 12000, 0.0f);
+    FrontEnd front(12000, 1500.0);
+    auto base = front.process(std::span<const float>(audio));
+    Search search(kNormal, 4.0, front.factor());
+    const auto from = 480;
+    const auto size = search.reference_samples() + 40;
+    const auto window = std::span<const std::complex<double>>(base).subspan(from, size);
+    const auto strongest = search.scan(window, 15.0);
+    report.check(strongest.has_value(), "overlapping preambles: first lock");
+    if (strongest) {
+      const FrequencyExclusion skip{strongest->freq - 1.0, strongest->freq + 1.0};
+      const auto next = search.scan(window, 15.0, std::span(&skip, 1));
+      report.check(next && std::abs(next->freq - strongest->freq) > 5.0,
+                   "overlapping preambles: second lock");
+    }
+  }
 
   // Noise alone must not lock above the receiver threshold.
   {

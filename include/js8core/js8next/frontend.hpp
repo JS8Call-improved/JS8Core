@@ -58,6 +58,12 @@ struct Lock {
   double scale = 0.0;   // baseband likelihood scale
 };
 
+// Inclusive carrier-offset interval excluded from a correlation search.
+struct FrequencyExclusion {
+  double low_hz;
+  double high_hz;
+};
+
 // Matched-preamble search over overlapping valid FFT correlations. No start
 // time or carrier phase is assumed; the scan window may include history.
 class Search {
@@ -70,6 +76,12 @@ class Search {
   // first `len(x) - h + 1` start positions, or null when it is too weak.
   std::optional<Lock> scan(std::span<const std::complex<double>> x,
                            double threshold) const;
+
+  // As above, but ignore the specified carrier-offset intervals. This lets a
+  // caller find additional peaks without letting an existing lock mask them.
+  std::optional<Lock> scan(
+      std::span<const std::complex<double>> x, double threshold,
+      std::span<const FrequencyExclusion> excluded) const;
 
   int reference_samples() const { return reference_samples_; }
   double bin_hz() const { return bin_hz_; }
@@ -84,7 +96,8 @@ class Search {
   int shift_count_ = 0;
   std::vector<int> shifts_;
   std::vector<std::complex<double>> reference_;
-  std::vector<std::complex<double>> spectra_;
+  // A frequency-shifted filter is a circular view of this one spectrum.
+  std::vector<std::complex<double>> spectrum_;
   std::vector<double> time_;
 };
 

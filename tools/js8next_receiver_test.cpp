@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -103,6 +104,40 @@ bool slow_gap(const Codec& codec) {
   return checked && incomplete;
 }
 
+bool overlapping_turns(const Codec& codec) {
+  std::vector<std::string> texts{"CQ ALPHA TEST 73", "CQ BRAVO TEST 73"};
+  std::vector<float> audio(5000, 0.0f);
+  for (std::size_t i = 0; i < texts.size(); ++i) {
+    const auto payloads = codec.pack(texts[i], kNormal.payload_bytes);
+    std::vector<int> tones(kNormal.preamble.begin(), kNormal.preamble.end());
+    for (std::size_t j = 0; j < payloads.size(); ++j) {
+      const auto block = block_tones(kNormal, static_cast<std::uint16_t>(j), payloads[j]);
+      tones.insert(tones.end(), block.begin(), block.end());
+    }
+    WaveformConfig wave;
+    wave.center_hz = i ? 1510.0 : 1490.0;
+    wave.amplitude = 0.25;
+    const auto samples = waveform(kNormal, tones, wave);
+    audio.resize(std::max(audio.size(), samples.size() + 5000), 0.0f);
+    for (std::size_t j = 0; j < samples.size(); ++j) audio[j + 5000] += samples[j];
+  }
+  ReceiverConfig config;
+  config.mode = Mode::Normal;
+  config.search_span_hz = 12;
+  config.previews = false;
+  Receiver receiver(codec, config);
+  auto events = receiver.feed(audio);
+  auto tail = receiver.finish();
+  events.insert(events.end(), tail.begin(), tail.end());
+  std::vector<std::string> messages;
+  for (const auto& event : events) {
+    if (event.kind == ReceiveEvent::Kind::Message) messages.push_back(event.text);
+  }
+  std::sort(messages.begin(), messages.end());
+  std::sort(texts.begin(), texts.end());
+  return messages == texts;
+}
+
 }  // namespace
 
 int main() {
@@ -134,9 +169,18 @@ int main() {
   int checked = 0;
   int drafts = 0;
   int erasures = 0;
+  bool event_identity_ok = true;
+  std::map<std::uint64_t, double> identities;
   const auto collect = [&](const std::vector<ReceiveEvent>& events) {
     for (const auto& event : events) {
       using Kind = ReceiveEvent::Kind;
+      if (event.turn_id == 0) event_identity_ok = false;
+      const auto [it, inserted] = identities.emplace(event.turn_id, event.audio_frequency_hz);
+      if (!inserted && it->second != event.audio_frequency_hz) event_identity_ok = false;
+      if (event.kind == Kind::Message) {
+        const double expected_hz = event.mode == Mode::Normal ? 1501.5 : 1498.5;
+        if (std::abs(event.audio_frequency_hz - expected_hz) > 0.1) event_identity_ok = false;
+      }
       if (event.kind == Kind::Message) messages.push_back(event.text);
       if (event.kind == Kind::Checked) ++checked;
       if (event.kind == Kind::Draft) ++drafts;
@@ -151,6 +195,7 @@ int main() {
   }
   collect(receiver.finish());
   if (messages != expected || checked != blocks || drafts == 0 || erasures != 0 ||
+      !event_identity_ok || identities.size() < 2 ||
       !receiver.finish().empty()) {
     std::fprintf(stderr, "Receiver: %zu messages, %d/%d checks, %d drafts, %d erasures\n",
                  messages.size(), checked, blocks, drafts, erasures);
@@ -162,6 +207,10 @@ int main() {
   }
   if (!slow_gap(codec)) {
     std::fputs("JS8Next Slow receiver accepted or lost track across an erased block\n", stderr);
+    return 1;
+  }
+  if (!overlapping_turns(codec)) {
+    std::fputs("JS8Next overlapping turns failed\n", stderr);
     return 1;
   }
 }

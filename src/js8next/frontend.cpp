@@ -190,26 +190,11 @@ Search::Search(const Profile& profile, double span_hz, double factor)
         std::polar(1.0, 2.0 * std::numbers::pi * t * freq);
   }
 
-  std::vector<Complex> spectrum(static_cast<std::size_t>(fft_size_),
-                                Complex{0.0, 0.0});
-  std::copy(reference_.begin(), reference_.end(), spectrum.begin());
-  fft(spectrum, true);
+  spectrum_.assign(static_cast<std::size_t>(fft_size_), Complex{0.0, 0.0});
+  std::copy(reference_.begin(), reference_.end(), spectrum_.begin());
+  fft(spectrum_, true);
   const double norm = 1.0 / std::sqrt(static_cast<double>(reference_samples_));
-  for (Complex& value : spectrum) value = std::conj(value) * norm;
-
-  spectra_.assign(static_cast<std::size_t>(shift_count_) * fft_size_,
-                  Complex{0.0, 0.0});
-  for (int row = 0; row < shift_count_; ++row) {
-    // numpy.roll(spectrum, shift)[j] == spectrum[(j - shift) mod n].
-    const int shift = shifts_[static_cast<std::size_t>(row)];
-    Complex* dst =
-        spectra_.data() + static_cast<std::size_t>(row) * fft_size_;
-    for (int j = 0; j < fft_size_; ++j) {
-      int source = (j - shift) % fft_size_;
-      if (source < 0) source += fft_size_;
-      dst[j] = spectrum[static_cast<std::size_t>(source)];
-    }
-  }
+  for (Complex& value : spectrum_) value = std::conj(value) * norm;
   time_.resize(static_cast<std::size_t>(reference_samples_));
   for (int i = 0; i < reference_samples_; ++i) {
     time_[static_cast<std::size_t>(i)] =
@@ -219,6 +204,12 @@ Search::Search(const Profile& profile, double span_hz, double factor)
 
 std::optional<Lock> Search::scan(std::span<const Complex> x,
                                  double threshold) const {
+  return scan(x, threshold, {});
+}
+
+std::optional<Lock> Search::scan(
+    std::span<const Complex> x, double threshold,
+    std::span<const FrequencyExclusion> excluded) const {
   const int h = reference_samples_;
   const int m = static_cast<int>(x.size()) - h + 1;
   if (m <= 0 || static_cast<int>(x.size()) > fft_size_) return std::nullopt;
@@ -251,12 +242,21 @@ std::optional<Lock> Search::scan(std::span<const Complex> x,
   int best_pos = 0;
   double best_stat = -1.0;
   for (int row = 0; row < shift_count_; ++row) {
-    const Complex* filter =
-        spectra_.data() + static_cast<std::size_t>(row) * fft_size_;
+    const double row_hz = shifts_[static_cast<std::size_t>(row)] * bin_hz_;
+    if (std::any_of(excluded.begin(), excluded.end(),
+                    [row_hz](const FrequencyExclusion& interval) {
+                      return row_hz >= interval.low_hz && row_hz <= interval.high_hz;
+                    })) {
+      continue;
+    }
+    const int shift = shifts_[static_cast<std::size_t>(row)];
+    int source = (fft_size_ - shift) % fft_size_;
+    if (source < 0) source += fft_size_;
     for (int j = 0; j < fft_size_; ++j) {
       work[static_cast<std::size_t>(j)] =
           spectrum[static_cast<std::size_t>(j)] *
-          filter[static_cast<std::size_t>(j)];
+          spectrum_[static_cast<std::size_t>(source)];
+      if (++source == fft_size_) source = 0;
     }
     fft(work, false);
     for (int b = 0; b < m; ++b) {
@@ -324,6 +324,12 @@ std::optional<Lock> Search::scan(std::span<const Complex> x,
     }
   }
   freq = 0.5 * (low + high);
+  if (std::any_of(excluded.begin(), excluded.end(),
+                  [freq](const FrequencyExclusion& interval) {
+                    return freq >= interval.low_hz && freq <= interval.high_hz;
+                  })) {
+    return std::nullopt;
+  }
   const double correlation = magnitude(freq);
   const double metric =
       correlation * correlation * inv[static_cast<std::size_t>(best_pos)] /

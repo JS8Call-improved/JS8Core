@@ -42,11 +42,14 @@ struct CheckedBlock {
 
 class Session {
  public:
-  Session(const Profile& profile, Position start, Lock lock, int list_size)
+  Session(const Profile& profile, Position start, Lock lock, int list_size,
+          std::uint64_t turn_id, double center_hz)
       : profile(profile),
         start(start),
         watch(start + 3 * profile.symbol_samples(480)),
         lock(lock),
+        turn_id(turn_id),
+        center_hz(center_hz),
         track(profile, lock),
         beam(profile, 0, list_size),
         ns(profile.symbol_samples(480)),
@@ -57,8 +60,11 @@ class Session {
   Position position() const { return start + static_cast<Position>(slot) * ns; }
 
   ReceiveEvent event(Kind kind, std::string text = {}, double score = 0.0) const {
-    return {kind, profile.mode, seq, std::max<Position>(0, position() - 8) /
-                kFrontEndRate, std::move(text), lock.freq, score};
+    ReceiveEvent result{kind, profile.mode, seq, std::max<Position>(0, position() - 8) /
+                            kFrontEndRate, std::move(text), lock.freq, score};
+    result.turn_id = turn_id;
+    result.audio_frequency_hz = center_hz + lock.freq;
+    return result;
   }
 
   bool advance(std::span<const Sample> input, const Codec& codec,
@@ -246,6 +252,8 @@ class Session {
   Position start;
   Position watch;
   Lock lock;
+  std::uint64_t turn_id;
+  double center_hz;
   Track track;
   BeamDecoder beam;
   int ns;
@@ -271,7 +279,7 @@ struct Channel {
   const Profile& profile;
   Search search;
   Position cursor = 1;
-  std::optional<Session> session;
+  std::vector<std::unique_ptr<Session>> sessions;
 };
 
 }  // namespace
@@ -282,6 +290,7 @@ class Receiver::Impl {
       : codec(std::move(codec)), config(config),
         front(config.sample_rate, config.center_hz) {
     if (!this->codec.valid() || config.list_size < 64 || config.list_size > 32768 ||
+        config.max_sessions < 1 || config.max_sessions > 64 ||
         !std::isfinite(config.sync_threshold) || config.sync_threshold <= 0.0 ||
         !std::isfinite(config.draft_threshold) || config.draft_threshold <= 0.0) {
       throw std::invalid_argument("Invalid JS8Next receiver configuration");
@@ -300,29 +309,46 @@ class Receiver::Impl {
 
   void acquire(Channel& channel, Position start, Lock lock,
                std::vector<ReceiveEvent>& events) {
-    channel.session.emplace(channel.profile, start, lock, config.list_size);
-    channel.cursor = start + channel.search.reference_samples();
-    auto event = channel.session->event(Kind::Sync, {}, lock.metric);
-    event.seconds = (channel.cursor - front.delay()) / kFrontEndRate;
+    channel.sessions.push_back(std::make_unique<Session>(
+        channel.profile, start, lock, config.list_size, next_turn_id++, config.center_hz));
+    auto event = channel.sessions.back()->event(Kind::Sync, {}, lock.metric);
+    event.seconds = (start + channel.search.reference_samples() - front.delay()) / kFrontEndRate;
     events.push_back(std::move(event));
   }
 
-  bool search(Channel& channel, Position& cursor, Position end, bool final,
-              double threshold, std::vector<ReceiveEvent>& events) {
+  void search(Channel& channel, Position end, bool final,
+              std::vector<ReceiveEvent>& events) {
     const int history = channel.search.reference_samples() - 1;
-    while (end - cursor > history) {
-      const Position count = std::min(end - cursor - history, kSearchWindow);
+    while (end - channel.cursor > history) {
+      const Position count = std::min(end - channel.cursor - history, kSearchWindow);
       if (count < kSearchWindow && !final) break;
-      const Position from = cursor;
-      const auto lock = channel.search.scan(window(from, count + history), threshold);
-      cursor += std::min(count, kSearchStride);
-      if (lock && lock->pos < kSearchStride) {
-        if (channel.session) events.push_back(channel.session->event(Kind::Incomplete));
-        acquire(channel, from + lock->pos, *lock, events);
-        return true;
+      const Position from = channel.cursor;
+      std::vector<FrequencyExclusion> excluded;
+      for (const auto& other : channels) {
+        for (const auto& session : other.sessions) {
+          // Only suppress an overlapping signal, not another station using
+          // the same frequency after the current turn.
+          if ((other.profile.mode == channel.profile.mode || session->has_check) &&
+              session->position() + session->ns >= from) {
+            const double radius = std::max(session->profile.baud(), channel.profile.baud());
+            excluded.push_back({session->lock.freq - radius, session->lock.freq + radius});
+          }
+        }
       }
+      for (;;) {
+        std::size_t active = 0;
+        for (const auto& other : channels) active += other.sessions.size();
+        if (active >= static_cast<std::size_t>(config.max_sessions)) break;
+        const auto lock = channel.search.scan(window(from, count + history),
+                                              config.sync_threshold, excluded);
+        if (!lock || lock->pos >= kSearchStride) break;
+        const Position start = from + lock->pos;
+        acquire(channel, start, *lock, events);
+        excluded.push_back({lock->freq - channel.profile.baud(),
+                            lock->freq + channel.profile.baud()});
+      }
+      channel.cursor += std::min(count, kSearchStride);
     }
-    return false;
   }
 
   void process(std::vector<Sample> samples, bool final,
@@ -330,13 +356,42 @@ class Receiver::Impl {
     buffer.insert(buffer.end(), samples.begin(), samples.end());
     const Position end = base + static_cast<Position>(buffer.size());
     for (auto& channel : channels) {
-      for (;;) {
-        if (!channel.session &&
-            !search(channel, channel.cursor, end, final, config.sync_threshold, events)) break;
-        auto& session = *channel.session;
-        if (!session.has_check && session.seq == 0 && session.lock.metric < 22.0 &&
-            search(channel, session.watch, end, final,
-                   std::max(18.5, 1.3 * session.lock.metric), events)) continue;
+      search(channel, end, final, events);
+      for (auto it = channel.sessions.begin(); it != channel.sessions.end();) {
+        auto* current = it->get();
+        if (!current->has_check && current->seq == 0 && current->lock.metric < 22.0) {
+          const int history = channel.search.reference_samples() - 1;
+          while (end - current->watch > history) {
+            const Position count = std::min(end - current->watch - history, kSearchWindow);
+            if (count < kSearchWindow && !final) break;
+            const Position from = current->watch;
+            std::vector<FrequencyExclusion> excluded;
+            for (const auto& other : channels) {
+              for (const auto& candidate : other.sessions) {
+                if (candidate.get() == current) continue;
+                const double radius = std::max(candidate->profile.baud(), channel.profile.baud());
+                excluded.push_back({candidate->lock.freq - radius, candidate->lock.freq + radius});
+              }
+            }
+            auto hit = channel.search.scan(window(from, count + history),
+                std::max(18.5, 1.3 * current->lock.metric), excluded);
+            current->watch += std::min(count, kSearchStride);
+            if (!hit || hit->pos >= kSearchStride ||
+                std::abs(hit->freq - current->lock.freq) > channel.profile.baud()) {
+              continue;
+            }
+            events.push_back(current->event(Kind::Incomplete));
+            *it = std::make_unique<Session>(channel.profile, from + hit->pos, *hit,
+                                            config.list_size, next_turn_id++, config.center_hz);
+            current = it->get();
+            auto event = current->event(Kind::Sync, {}, hit->metric);
+            event.seconds = (from + hit->pos + channel.search.reference_samples() -
+                             front.delay()) / kFrontEndRate;
+            events.push_back(std::move(event));
+            break;
+          }
+        }
+        auto& session = *current;
         bool ended = false;
         while (session.position() + session.ns + 1 <= end && !ended) {
           const auto input = window(session.position() - 1, session.ns + 2);
@@ -344,46 +399,27 @@ class Receiver::Impl {
             ended = session.boundary(codec, config.slow_recovery, events);
           }
         }
-        if (session.has_check) {
-          for (auto& other : channels) {
-            if (&other == &channel) continue;
-            if (other.session && !other.session->has_check &&
-                other.session->start < session.position() &&
-                other.session->position() >= session.start) {
-              events.push_back(other.session->event(Kind::Incomplete));
-              other.session.reset();
-            }
-            if (!other.session) other.cursor = std::max(other.cursor, session.position() - 2);
-          }
-        }
         if (ended) {
-          const int overlap = session.drops >= 2 ? 215 * session.ns : 2;
-          channel.cursor = std::max({channel.cursor, base + 1, session.position() - overlap});
-          channel.session.reset();
+          it = channel.sessions.erase(it);
           continue;
         }
         if (final) {
-          const Position rewind = session.position() -
-              (kBlockSymbols * session.drops + (session.track.slots() - kPreambleSymbols)) *
-                  session.ns;
-          const bool retry = session.drops != 0;
           events.push_back(session.event(Kind::Incomplete));
-          channel.session.reset();
-          if (retry) {
-            channel.cursor = std::max({channel.cursor, base + 1, rewind});
-            continue;
-          }
+          it = channel.sessions.erase(it);
+          continue;
         }
-        break;
+        ++it;
       }
     }
     Position keep = end;
     for (const auto& channel : channels) {
-      const Position needed = channel.session
-          ? std::max(channel.session->start,
-                     channel.session->position() - 216 * channel.session->ns)
-          : channel.cursor;
-      keep = std::min(keep, needed - 2);
+      keep = std::min(keep, channel.cursor - 2);
+      for (const auto& session : channel.sessions) {
+        keep = std::min(keep, session->position() - 2);
+        if (!session->has_check && session->seq == 0 && session->lock.metric < 22.0) {
+          keep = std::min(keep, session->watch - 2);
+        }
+      }
     }
     if (keep > base) {
       buffer.erase(buffer.begin(), buffer.begin() + (keep - base));
@@ -397,6 +433,7 @@ class Receiver::Impl {
   std::vector<Channel> channels;
   std::vector<Sample> buffer;
   Position base = 0;
+  std::uint64_t next_turn_id = 1;
   bool finished = false;
 };
 

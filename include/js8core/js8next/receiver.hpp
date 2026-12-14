@@ -22,6 +22,8 @@ struct ReceiverConfig {
   int list_size = 8192;
   bool previews = true;
   bool slow_recovery = true;
+  // Maximum simultaneous preamble locks across both profiles.
+  int max_sessions = 8;
 };
 
 struct ReceiveEvent {
@@ -37,6 +39,10 @@ struct ReceiveEvent {
   double frequency_offset_hz;
   double score;  // Sync correlation metric or checked channel evidence in bits.
   Recovery recovery = Recovery::None;
+  // Unique within this Receiver, shared by every event for the same turn.
+  std::uint64_t turn_id = 0;
+  // Estimated audio center of the acquired signal, independent of the marker.
+  double audio_frequency_hz = 0.0;
 };
 
 // Streaming OTA/1 receiver. Each instance consumes a single tuned passband.
