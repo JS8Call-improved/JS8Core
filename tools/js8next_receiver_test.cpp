@@ -159,6 +159,49 @@ bool overlapping_turns(const Codec& codec, double offset = 10.0,
   return messages == texts;
 }
 
+bool rejects_unconfirmed_previews(const Codec& codec, int bad_block) {
+  const auto payloads = codec.pack(
+      "CQ THIS IS A JS8NEXT RECEIVER TEST. COPY THE WHOLE TURN AND CONFIRM THE MESSAGE. 73",
+      kNormal.payload_bytes);
+  if (payloads.size() < 2) return false;
+  std::vector<int> tones(kNormal.preamble.begin(), kNormal.preamble.end());
+  for (int block = 0; block <= bad_block; ++block) {
+    auto slots = block_tones(kNormal, static_cast<std::uint16_t>(block), payloads[block]);
+    if (block == bad_block) {
+      // Leave plausible data and a strong preamble, but contradict every
+      // observed pilot and stop before the affected block can check.
+      for (const int pilot : kPilotSlots) slots[pilot] = (slots[pilot] + 8) % kNormal.tones;
+      slots.resize(kPilotSlots[2] - 1);
+    }
+    tones.insert(tones.end(), slots.begin(), slots.end());
+  }
+  WaveformConfig wave;
+  wave.center_hz = 1450;
+  auto signal = waveform(kNormal, tones, wave);
+  std::vector<float> audio(12000, 0.0f);
+  audio.insert(audio.end(), signal.begin(), signal.end());
+  std::uint32_t noise = 42;
+  for (float& sample : audio) {
+    noise = 1664525u * noise + 1013904223u;
+    sample += (static_cast<float>(noise >> 16) / 32768.0f - 1.0f) * 0.02f;
+  }
+  ReceiverConfig config;
+  config.band = ReceiveBand{1300, 1700};
+  config.mode = Mode::Normal;
+  Receiver receiver(codec, config);
+  auto events = receiver.feed(audio);
+  auto tail = receiver.finish();
+  events.insert(events.end(), tail.begin(), tail.end());
+  if (bad_block == 0) return events.empty();
+  bool checked_first = false;
+  for (const auto& event : events) {
+    using Kind = ReceiveEvent::Kind;
+    if (event.kind == Kind::Checked && event.block == 0) checked_first = true;
+    if (event.kind == Kind::Draft && event.block == 1) return false;
+  }
+  return checked_first;
+}
+
 }  // namespace
 
 int main() {
@@ -192,19 +235,31 @@ int main() {
   int erasures = 0;
   bool event_identity_ok = true;
   std::map<std::uint64_t, double> identities;
+  std::map<std::pair<std::uint64_t, std::uint16_t>, std::vector<std::string>> previews;
   const auto collect = [&](const std::vector<ReceiveEvent>& events) {
     for (const auto& event : events) {
       using Kind = ReceiveEvent::Kind;
       if (event.turn_id == 0) event_identity_ok = false;
       const auto [it, inserted] = identities.emplace(event.turn_id, event.audio_frequency_hz);
       if (!inserted && it->second != event.audio_frequency_hz) event_identity_ok = false;
+      if (inserted != (event.kind == Kind::Sync)) event_identity_ok = false;
       if (event.kind == Kind::Message) {
         const double expected_hz = event.mode == Mode::Normal ? 1501.5 : 1498.5;
         if (std::abs(event.audio_frequency_hz - expected_hz) > 0.1) event_identity_ok = false;
       }
       if (event.kind == Kind::Message) messages.push_back(event.text);
-      if (event.kind == Kind::Checked) ++checked;
-      if (event.kind == Kind::Draft) ++drafts;
+      const auto block = std::pair{event.turn_id, event.block};
+      if (event.kind == Kind::Checked) {
+        ++checked;
+        for (const auto& draft : previews[block]) {
+          if (!event.text.starts_with(draft)) event_identity_ok = false;
+        }
+        previews.erase(block);
+      }
+      if (event.kind == Kind::Draft) {
+        ++drafts;
+        previews[block].push_back(event.text);
+      }
       if (event.kind == Kind::Erasure) ++erasures;
     }
   };
@@ -240,6 +295,10 @@ int main() {
   }
   if (!overlapping_turns(codec, 0.0, true)) {
     std::fputs("JS8Next passband overlapping turns failed\n", stderr);
+    return 1;
+  }
+  if (!rejects_unconfirmed_previews(codec, 0) || !rejects_unconfirmed_previews(codec, 1)) {
+    std::fputs("JS8Next published unconfirmed speculation\n", stderr);
     return 1;
   }
 }

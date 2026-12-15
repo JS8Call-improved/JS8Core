@@ -56,6 +56,7 @@ struct Lock {
   double metric = 0.0;  // normalized correlation score
   double amp = 0.0;     // normalized amplitude in [0.76, 2.6]
   double scale = 0.0;   // baseband likelihood scale
+  std::optional<double> snr_db;  // Signal to noise in a 2500 Hz reference bandwidth
 };
 
 // Inclusive carrier-offset interval excluded from a correlation search.
@@ -68,6 +69,45 @@ struct FrequencyExclusion {
 // time or carrier phase is assumed; the scan window may include history.
 class Search {
  public:
+  class Window;
+  // Scratch for consecutive, overlapping windows from the same Search and
+  // sample stream. Keep one per cursor and discard it on discontinuities.
+  class CoarseOverlap {
+   private:
+    friend class Window;
+    std::int64_t first_start_ = 0;
+    std::vector<double> powers_;
+  };
+
+  // A prepared correlation window borrows the Search and its input samples.
+  // Repeated scans may change exclusions; the threshold is fixed per window.
+  class Window {
+   public:
+    std::optional<Lock> scan(std::span<const FrequencyExclusion> excluded = {});
+
+   private:
+    friend class Search;
+    Window(const Search& search, std::span<const std::complex<double>> samples,
+           double threshold, CoarseOverlap* overlap, std::int64_t first_start,
+           int advance);
+
+    struct Peak {
+      double score = -1.0;
+      int position = 0;
+    };
+    void correlate(std::span<const int> rows);
+    static constexpr int kFineBatch = 4;
+    const Search& search_;
+    std::span<const std::complex<double>> samples_;
+    double threshold_;
+    std::vector<double> energy_prefix_;
+    std::vector<double> inv_energy_;
+    std::vector<bool> shortlist_;
+    std::vector<std::complex<double>> input_spectrum_;
+    std::vector<std::complex<double>> work_;
+    std::vector<Peak> row_peaks_;
+  };
+
   // `span_hz` bounds the carrier search and `factor` comes from FrontEnd.
   Search(Profile const& profile, double span_hz, double factor);
 
@@ -82,6 +122,10 @@ class Search {
   std::optional<Lock> scan(
       std::span<const std::complex<double>> x, double threshold,
       std::span<const FrequencyExclusion> excluded) const;
+
+  Window prepare(std::span<const std::complex<double>> x, double threshold) const;
+  Window prepare(std::span<const std::complex<double>> x, double threshold,
+                 CoarseOverlap& overlap, std::int64_t first_start, int advance) const;
 
   int reference_samples() const { return reference_samples_; }
   double bin_hz() const { return bin_hz_; }

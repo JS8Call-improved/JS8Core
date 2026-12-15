@@ -8,6 +8,7 @@
 #include <iterator>
 #include <numbers>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -32,6 +33,11 @@ double log_sum_exp(std::span<const double> values) {
   double sum = 0.0;
   for (double value : values) sum += std::exp(value - peak);
   return peak + std::log(sum);
+}
+
+std::size_t common_prefix(std::string_view left, std::string_view right) {
+  return std::mismatch(left.begin(), left.end(), right.begin(), right.end()).first -
+         left.begin();
 }
 
 struct CheckedBlock {
@@ -62,11 +68,32 @@ class Session {
   Position position() const { return start + static_cast<Position>(slot) * ns; }
 
   ReceiveEvent event(Kind kind, std::string text = {}, double score = 0.0) const {
-    ReceiveEvent result{kind, profile.mode, seq, std::max<Position>(0, position() - 8) /
-                            kFrontEndRate, std::move(text), lock.freq, score};
-    result.turn_id = turn_id;
-    result.audio_frequency_hz = center_hz + lock.freq;
-    return result;
+    return {kind, profile.mode, seq, std::max<Position>(0, position() - 8) /
+                kFrontEndRate, std::move(text), lock.freq, score, Recovery::None,
+            turn_id, center_hz + lock.freq, lock.snr_db};
+  }
+
+  void announce(std::vector<ReceiveEvent>& events) {
+    if (announced) return;
+    announced = true;
+    auto sync = event(Kind::Sync, {}, lock.metric);
+    sync.block = 0;
+    sync.seconds = (start + kPreambleSymbols * ns - 8) / kFrontEndRate;
+    events.push_back(std::move(sync));
+  }
+
+  void retire(std::vector<ReceiveEvent>& events) const {
+    if (announced) events.push_back(event(Kind::Incomplete));
+  }
+
+  bool watches_for_replacement() const {
+    return !announced && seq == 0 && lock.metric < 22.0;
+  }
+
+  bool unsupported() const {
+    // A wideband noise peak gets a full CRC attempt, but does not occupy a
+    // slot for a second block without any pilot support.
+    return !announced && lock.metric < 18.5 && supporting_pilots == 0;
   }
 
   bool advance(std::span<const Sample> input, const Codec& codec,
@@ -77,20 +104,53 @@ class Session {
     const auto row = track.step(taps, slot++);
     if (slot <= kPreambleSymbols) return false;
     const int index = (slot - kPreambleSymbols - 1) % kBlockSymbols;
-    if (grid[index] < 0) {
-      beam.step(row);
-      if (config.previews && (has_check || lock.metric >= config.draft_threshold) &&
-          beam.slots() % 2 == 0 && beam.slots() != kDataSymbols) {
-        std::vector<std::uint8_t> payload;
-        const int bits = beam.draft(payload);
-        auto draft = codec.preview(payload, bits);
-        if (draft != last_draft) {
-          last_draft = draft;
-          events.push_back(event(Kind::Draft, std::move(draft)));
-        }
-      }
+    const int pilot = grid[index];
+    if (pilot >= 0) {
+      // Track::step returns predictions made before observing this pilot.
+      const double evidence = row[pilot] - log_sum_exp(row) + std::log(profile.tones);
+      ++pilots_seen;
+      if (evidence >= 0.4) ++supporting_pilots;
+      pilot_evidence += evidence;
+      if (pilot_confirmed()) announce(events);
+      else update_draft({}, events);
+      return false;
+    }
+    beam.step(row);
+    if (config.previews && pilot_confirmed() &&
+        (has_check || lock.metric >= config.draft_threshold) &&
+        beam.slots() % 2 == 0 && beam.slots() != kDataSymbols) {
+      std::vector<std::uint8_t> payload;
+      const int bits = beam.draft(payload);
+      update_draft(codec.preview(payload, bits), events);
     }
     return index == kBlockSymbols - 1;
+  }
+
+  bool pilot_confirmed() const {
+    // Require repeat support for a marginal preamble. A strong preamble or
+    // immediately preceding checked block can use the first pilot when it
+    // clearly wins. An erasure resets that shortcut.
+    const bool strong_preamble = seq == 0 && lock.metric >= 28.0;
+    const bool strong_reference = strong_preamble || (has_check && drops == 0);
+    if (pilots_seen == 1 && strong_reference) {
+      return pilot_evidence >= (strong_preamble ? 0.75 : 2.0);
+    }
+    return supporting_pilots >= 2 && pilot_evidence >= (strong_reference ? 2.25 : 3.5);
+  }
+
+  void update_draft(std::string next, std::vector<ReceiveEvent>& events) {
+    const auto retained = common_prefix(last_draft, next);
+    if (retained < last_draft.size()) {
+      last_draft.resize(retained);
+      events.push_back(event(Kind::Draft, last_draft));
+    } else {
+      const auto stable = common_prefix(candidate_draft, next);
+      if (stable >= 3 && stable > retained) {
+        last_draft = next.substr(0, stable);
+        events.push_back(event(Kind::Draft, last_draft));
+      }
+    }
+    candidate_draft = std::move(next);
   }
 
   std::optional<CheckedBlock> validate(
@@ -140,9 +200,8 @@ class Session {
     if (beam.check(payload)) {
       if (auto checked = validate(codec, std::move(payload), post, seq)) return checked;
     }
-    const auto alternate = track.alternative();
-    int multiplier = 4;
-    for (auto rows : {post, std::span(alternate)}) {
+    const auto try_replay = [&](std::span<const double> rows, int multiplier)
+        -> std::optional<CheckedBlock> {
       BeamDecoder replay(profile, seq, std::min(width * multiplier, 65536));
       for (int i = 0; i < kDataSymbols; ++i) {
         replay.step(rows.subspan(i * profile.tones, profile.tones));
@@ -152,8 +211,11 @@ class Session {
           return checked;
         }
       }
-      multiplier = 8;
-    }
+      return std::nullopt;
+    };
+    if (auto checked = try_replay(post, 4)) return checked;
+    const auto alternate = track.alternative();
+    if (auto checked = try_replay(alternate, 8)) return checked;
     if (!capture) return std::nullopt;
     if (!has_check && lock.metric < 18.0) {
       const double noise = std::log(32.0) + lock.amp * lock.amp;
@@ -199,13 +261,14 @@ class Session {
     pending.reset();
   }
 
-  bool boundary(const Codec& codec, bool slow_recovery,
+  bool boundary(const Codec& codec, bool slow_recovery, bool passband,
                 std::vector<ReceiveEvent>& events) {
     const auto post = track.replay();
     std::optional<detail::Capture> capture;
     if (profile.mode == Mode::Slow && slow_recovery) capture.emplace(seq, track);
     auto checked = decode(codec, post, capture ? &*capture : nullptr);
     if (checked) {
+      announce(events);
       has_check = true;
       drops = 0;
       if (capture) {
@@ -234,19 +297,24 @@ class Session {
         return true;
       }
     } else {
+      if (passband && unsupported()) return true;
       ++drops;
       if (capture && !gap && drops == 1) pending = std::move(capture);
       else forget();
-      events.push_back(event(Kind::Erasure));
+      if (announced) events.push_back(event(Kind::Erasure));
     }
     if (drops >= 2 || seq == 65535) {
-      events.push_back(event(Kind::Incomplete));
+      retire(events);
       return true;
     }
     track.next_block(checked ? std::span<const std::uint8_t>(checked->tones)
                              : std::span<const std::uint8_t>{});
     beam = BeamDecoder(profile, ++seq, width);
     last_draft.clear();
+    candidate_draft.clear();
+    pilots_seen = 0;
+    supporting_pilots = 0;
+    pilot_evidence = 0;
     return false;
   }
 
@@ -269,7 +337,12 @@ class Session {
   int width;
   int slot = 0;
   bool gap = false;
+  bool announced = false;
+  int pilots_seen = 0;
+  int supporting_pilots = 0;
+  double pilot_evidence = 0;
   std::string last_draft;
+  std::string candidate_draft;
   std::vector<std::vector<std::uint8_t>> frames;
   std::deque<detail::Capture> history;
   std::optional<detail::Capture> pending;
@@ -280,6 +353,7 @@ struct Channel {
       : profile(profile), search(profile, span, factor) {}
   const Profile& profile;
   Search search;
+  Search::CoarseOverlap coarse_overlap;
   Position cursor = 1;
   std::vector<std::unique_ptr<Session>> sessions;
 };
@@ -295,6 +369,7 @@ class Receiver::Impl {
     if (!this->codec.valid() || config.list_size < 64 || config.list_size > 32768 ||
         (config.mode && *config.mode != Mode::Normal && *config.mode != Mode::Slow) ||
         config.max_sessions < 1 || config.max_sessions > 64 ||
+        config.max_provisional_sessions < 1 || config.max_provisional_sessions > 64 ||
         !std::isfinite(config.sync_threshold) || config.sync_threshold <= 0.0 ||
         !std::isfinite(config.draft_threshold) || config.draft_threshold <= 0.0) {
       throw std::invalid_argument("Invalid JS8Next receiver configuration");
@@ -351,7 +426,7 @@ class Receiver::Impl {
       for (auto& channel : tile->channels) {
         std::erase_if(channel.sessions, [&](const auto& session) {
           if (tile->owns(center + session->lock.freq)) return false;
-          publish(*tile, session->event(Kind::Incomplete), retired_events);
+          session->retire(tile->retired_events);
           return true;
         });
       }
@@ -362,7 +437,7 @@ class Receiver::Impl {
       if (!tile) continue;
       for (auto& channel : tile->channels) {
         for (const auto& session : channel.sessions) {
-          publish(*tile, session->event(Kind::Incomplete), retired_events);
+          session->retire(tile->retired_events);
         }
       }
       for (auto& event : tile->retired_events) publish(*tile, std::move(event), retired_events);
@@ -419,24 +494,19 @@ class Receiver::Impl {
     return std::span(buffer).subspan(pos - base, size);
   }
 
-  void acquire(Channel& channel, Position start, Lock lock,
-               std::vector<ReceiveEvent>& events) {
-    const double sync_time = (start + channel.search.reference_samples() - front.delay()) /
-                             kFrontEndRate;
+  void acquire(Channel& channel, Position start, Lock lock) {
     if (parent && !parent->reserve_session(*this, channel.profile.mode,
           config.center_hz + lock.freq, start / kFrontEndRate + time_offset, lock.metric)) {
       return;
     }
     channel.sessions.push_back(std::make_unique<Session>(
         channel.profile, start, lock, config.list_size, next_turn_id++, config.center_hz));
-    auto event = channel.sessions.back()->event(Kind::Sync, {}, lock.metric);
-    event.seconds = sync_time;
-    events.push_back(std::move(event));
   }
 
   bool reserve_session(const Impl& source, Mode mode, double frequency, double start,
                        double score) {
     std::size_t count = 0;
+    int provisional = 0;
     Impl* owner = nullptr;
     Channel* weakest_channel = nullptr;
     std::size_t weakest_index = 0;
@@ -446,6 +516,7 @@ class Receiver::Impl {
         count += channel.sessions.size();
         for (std::size_t i = 0; i < channel.sessions.size(); ++i) {
           const auto& session = *channel.sessions[i];
+          if (!session.has_check) ++provisional;
           // The neighboring filters can estimate slightly different centers
           // for a signal right on a tile boundary.
           if (tile.get() != &source && channel.profile.mode == mode &&
@@ -462,16 +533,16 @@ class Receiver::Impl {
         }
       }
     }
-    if (count < static_cast<std::size_t>(config.max_sessions)) return true;
+    if (count < static_cast<std::size_t>(config.max_sessions) &&
+        provisional < config.max_provisional_sessions) return true;
     if (!weakest_channel) return false;
     auto& sessions = weakest_channel->sessions;
-    owner->retired_events.push_back(sessions[weakest_index]->event(Kind::Incomplete));
+    sessions[weakest_index]->retire(owner->retired_events);
     sessions.erase(sessions.begin() + weakest_index);
     return true;
   }
 
-  void search(Channel& channel, Position end, bool final,
-              std::vector<ReceiveEvent>& events) {
+  void search(Channel& channel, Position end, bool final) {
     const int history = channel.search.reference_samples() - 1;
     while (end - channel.cursor > history) {
       const Position count = std::min(end - channel.cursor - history, kSearchWindow);
@@ -489,15 +560,20 @@ class Receiver::Impl {
           }
         }
       }
+      std::optional<Search::Window> prepared;
       for (;;) {
         std::size_t active = 0;
         for (const auto& other : channels) active += other.sessions.size();
-        if (active >= static_cast<std::size_t>(config.max_sessions)) break;
-        const auto lock = channel.search.scan(window(from, count + history),
-                                              config.sync_threshold, excluded);
+        if (!parent && active >= static_cast<std::size_t>(config.max_sessions)) break;
+        if (!prepared) {
+          prepared.emplace(channel.search.prepare(window(from, count + history),
+              config.sync_threshold, channel.coarse_overlap, from,
+              static_cast<int>(std::min(count, kSearchStride))));
+        }
+        const auto lock = prepared->scan(excluded);
         if (!lock || lock->pos >= kSearchStride) break;
         const Position start = from + lock->pos;
-        if (owns(config.center_hz + lock->freq)) acquire(channel, start, *lock, events);
+        if (owns(config.center_hz + lock->freq)) acquire(channel, start, *lock);
         excluded.push_back({lock->freq - channel.profile.baud(),
                             lock->freq + channel.profile.baud()});
       }
@@ -510,16 +586,20 @@ class Receiver::Impl {
     buffer.insert(buffer.end(), samples.begin(), samples.end());
     const Position end = base + static_cast<Position>(buffer.size());
     for (auto& channel : channels) {
-      search(channel, end, final, events);
+      search(channel, end, final);
       for (auto it = channel.sessions.begin(); it != channel.sessions.end();) {
         auto* current = it->get();
-        if (!current->has_check && current->seq == 0 && current->lock.metric < 22.0) {
+        if (current->watches_for_replacement()) {
           const int history = channel.search.reference_samples() - 1;
           while (end - current->watch > history) {
             const Position count = std::min(end - current->watch - history, kSearchWindow);
             if (count < kSearchWindow && !final) break;
             const Position from = current->watch;
             auto excluded = band_exclusions(channel.search);
+            const double radius = channel.profile.baud();
+            const double outside = config.search_span_hz + 1;
+            excluded.push_back({-outside, current->lock.freq - radius});
+            excluded.push_back({current->lock.freq + radius, outside});
             for (const auto& other : channels) {
               for (const auto& candidate : other.sessions) {
                 if (candidate.get() == current) continue;
@@ -535,14 +615,10 @@ class Receiver::Impl {
                 std::abs(hit->freq - current->lock.freq) > channel.profile.baud()) {
               continue;
             }
-            events.push_back(current->event(Kind::Incomplete));
+            current->retire(events);
             *it = std::make_unique<Session>(channel.profile, from + hit->pos, *hit,
                                             config.list_size, next_turn_id++, config.center_hz);
             current = it->get();
-            auto event = current->event(Kind::Sync, {}, hit->metric);
-            event.seconds = (from + hit->pos + channel.search.reference_samples() -
-                             front.delay()) / kFrontEndRate;
-            events.push_back(std::move(event));
             break;
           }
         }
@@ -551,7 +627,7 @@ class Receiver::Impl {
         while (session.position() + session.ns + 1 <= end && !ended) {
           const auto input = window(session.position() - 1, session.ns + 2);
           if (session.advance(input, codec, config, events)) {
-            ended = session.boundary(codec, config.slow_recovery, events);
+            ended = session.boundary(codec, config.slow_recovery, parent != nullptr, events);
           }
         }
         if (ended) {
@@ -559,7 +635,7 @@ class Receiver::Impl {
           continue;
         }
         if (final) {
-          events.push_back(session.event(Kind::Incomplete));
+          session.retire(events);
           it = channel.sessions.erase(it);
           continue;
         }
@@ -571,7 +647,7 @@ class Receiver::Impl {
       keep = std::min(keep, channel.cursor - 2);
       for (const auto& session : channel.sessions) {
         keep = std::min(keep, session->position() - 2);
-        if (!session->has_check && session->seq == 0 && session->lock.metric < 22.0) {
+        if (session->watches_for_replacement()) {
           keep = std::min(keep, session->watch - 2);
         }
       }

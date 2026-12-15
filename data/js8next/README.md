@@ -28,8 +28,11 @@ search around `center_hz`.
 
 The engine emits `js8next::ReceiveEvent` through `on_event`. Use `turn_id` to
 associate events for a turn and `audio_frequency_hz` for its measured center.
-`Message` carries complete UTF-8 text. `Draft` is provisional, and `Checked`
-and `Draft` carry fragment bytes that may end within a UTF-8 character.
+`Sync` follows pilot or CRC confirmation, and carries the preamble end time.
+`Draft` is provisional and replaces the previous draft for the same block;
+an empty draft clears it. A checked block, erasure, or incomplete turn
+supersedes any draft. `Checked` and `Draft` carry fragment bytes that may end
+within a UTF-8 character. `Message` carries complete UTF-8 text.
 
 ## Regenerate
 

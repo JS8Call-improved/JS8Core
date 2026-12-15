@@ -23,6 +23,7 @@ struct ReceiverConfig {
   std::optional<Mode> mode;  // Empty searches both profiles.
   double search_span_hz = 4.0;
   double sync_threshold = 15.0;
+  // Minimum preamble score for drafts before the first CRC check.
   double draft_threshold = 21.0;
   int list_size = 8192;
   bool previews = true;
@@ -32,9 +33,13 @@ struct ReceiverConfig {
   // When set, search signal centers throughout this audio band. center_hz
   // remains the reference for frequency_offset_hz.
   std::optional<ReceiveBand> band;
+  // Maximum number of simultaneous candidates without a CRC check in band mode.
+  int max_provisional_sessions = 6;
 };
 
 struct ReceiveEvent {
+  // Sync is published after pilot or CRC confirmation. Its timestamp is the
+  // end of the preamble, even if confirmation arrived later.
   enum class Kind { Sync, Checked, Erasure, Message, Incomplete, Draft };
   enum class Recovery { None, Replay, Deep, FollowingBlock };
   Kind kind;
@@ -42,6 +47,8 @@ struct ReceiveEvent {
   std::uint16_t block;
   double seconds;  // Relative to the first input sample, excluding FIR delay.
   // Checked and Draft carry source bytes, which may split a UTF-8 scalar.
+  // Each Draft replaces the previous one for this block (empty clears it).
+  // Checked, Erasure and Incomplete supersede an outstanding draft.
   // Message carries a complete, validated UTF-8 turn.
   std::string text;
   double frequency_offset_hz;
@@ -51,6 +58,8 @@ struct ReceiveEvent {
   std::uint64_t turn_id = 0;
   // Estimated audio center of the acquired signal, independent of the marker.
   double audio_frequency_hz = 0.0;
+  // Preamble SNR on the corresponding legacy JS8 profile's reporting scale.
+  std::optional<double> snr_db;
 };
 
 // Streaming OTA/1 receiver. Each instance consumes a single tuned passband.

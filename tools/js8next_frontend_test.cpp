@@ -128,18 +128,39 @@ int main() {
     audio.resize(audio.size() + 12000, 0.0f);
     FrontEnd front(12000, 1500.0);
     auto base = front.process(std::span<const float>(audio));
-    Search search(kNormal, 4.0, front.factor());
+    Search search(kNormal, 20.0, front.factor());
     const auto from = 480;
     const auto size = search.reference_samples() + 40;
     const auto window = std::span<const std::complex<double>>(base).subspan(from, size);
-    const auto strongest = search.scan(window, 15.0);
+    auto prepared = search.prepare(window, 15.0);
+    const auto strongest = prepared.scan();
     report.check(strongest.has_value(), "overlapping preambles: first lock");
     if (strongest) {
       const FrequencyExclusion skip{strongest->freq - 1.0, strongest->freq + 1.0};
       const auto next = search.scan(window, 15.0, std::span(&skip, 1));
       report.check(next && std::abs(next->freq - strongest->freq) > 5.0,
                    "overlapping preambles: second lock");
+      const auto reused = prepared.scan(std::span(&skip, 1));
+      report.check(next && reused && reused->pos == next->pos &&
+                       reused->freq == next->freq && reused->metric == next->metric,
+                   "overlapping preambles: reused search matches a fresh scan");
+      const auto first_again = prepared.scan();
+      report.check(first_again && first_again->pos == strongest->pos &&
+                       first_again->freq == strongest->freq &&
+                       first_again->metric == strongest->metric,
+                   "overlapping preambles: removing exclusions restores first lock");
     }
+    Search::CoarseOverlap overlap;
+    constexpr int advance = 4;
+    auto first_window = search.prepare(window, 15.0, overlap, from, advance);
+    report.check(first_window.scan().has_value(), "adjacent windows: first lock");
+    const auto shifted = std::span<const std::complex<double>>(base).subspan(from + advance, size);
+    auto second_window = search.prepare(shifted, 15.0, overlap, from + advance, advance);
+    const auto cached = second_window.scan();
+    const auto fresh = search.scan(shifted, 15.0);
+    report.check(cached && fresh && cached->pos == fresh->pos &&
+                     cached->freq == fresh->freq && cached->metric == fresh->metric,
+                 "adjacent windows: coarse overlap matches a fresh scan");
   }
 
   // Noise alone must not lock above the receiver threshold.

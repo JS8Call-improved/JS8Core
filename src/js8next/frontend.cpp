@@ -1,6 +1,7 @@
 #include "js8core/js8next/frontend.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
@@ -216,110 +217,196 @@ std::optional<Lock> Search::scan(std::span<const Complex> x,
 std::optional<Lock> Search::scan(
     std::span<const Complex> x, double threshold,
     std::span<const FrequencyExclusion> excluded) const {
-  const int h = reference_samples_;
-  const int m = static_cast<int>(x.size()) - h + 1;
-  if (m <= 0 || static_cast<int>(x.size()) > fft_size_) return std::nullopt;
+  return prepare(x, threshold).scan(excluded);
+}
 
-  std::vector<double> prefix(x.size() + 1, 0.0);
+Search::Window Search::prepare(std::span<const Complex> x, double threshold) const {
+  return Window(*this, x, threshold, nullptr, 0, 0);
+}
+
+Search::Window Search::prepare(std::span<const Complex> x, double threshold,
+                               CoarseOverlap& overlap, std::int64_t first_start,
+                               int advance) const {
+  return Window(*this, x, threshold, &overlap, first_start, advance);
+}
+
+Search::Window::Window(const Search& search, std::span<const Complex> x, double threshold,
+                       CoarseOverlap* overlap, std::int64_t first_start, int advance)
+    : search_(search), samples_(x), threshold_(threshold) {
+  const int h = search.reference_samples_;
+  const int m = static_cast<int>(x.size()) - h + 1;
+  if (m <= 0 || x.size() > static_cast<std::size_t>(search.fft_size_)) return;
+
+  energy_prefix_.resize(x.size() + 1);
   for (std::size_t i = 0; i < x.size(); ++i) {
-    prefix[i + 1] = prefix[i] + std::norm(x[i]);
+    energy_prefix_[i + 1] = energy_prefix_[i] + std::norm(x[i]);
   }
-  std::vector<double> inv(static_cast<std::size_t>(m));
+  inv_energy_.resize(m);
   double maximum = 0.0;
   for (int b = 0; b < m; ++b) {
-    const double energy = prefix[static_cast<std::size_t>(b + h)] -
-                          prefix[static_cast<std::size_t>(b)];
-    inv[static_cast<std::size_t>(b)] = energy;
+    const double energy = energy_prefix_[b + h] - energy_prefix_[b];
+    inv_energy_[b] = energy;
     maximum = std::max(maximum, energy);
   }
-  if (maximum < 1e-18) return std::nullopt;
+  if (maximum < 1e-18) return;
   const double floor_energy = std::max(1e-18, maximum * 1e-9);
-  for (double& energy : inv) {
-    energy = static_cast<double>(h) * factor_ / std::max(energy, floor_energy);
+  for (double& energy : inv_energy_) {
+    energy = static_cast<double>(h) * search.factor_ / std::max(energy, floor_energy);
   }
 
   // For wide searches, correlate on a sparse time grid first. Mixing each
   // window by the conjugate preamble makes a matching carrier a single FFT
   // peak. The fine search below still tests every sample and verifies the
   // peak with the original noise and interference gates.
-  std::vector<bool> shortlist(static_cast<std::size_t>(shift_count_), true);
-  if (span_hz_ > 12.0) {
+  shortlist_.assign(search.shift_count_, true);
+  if (search.span_hz_ > 12.0) {
     const int coarse_size = 2 * h;
+    constexpr int step = 4;
+    const auto coarse_bin = [&](int shift) {
+      return static_cast<int>(std::lround(shift * search.bin_hz_ * coarse_size / kFrontEndRate));
+    };
+    const int edge = coarse_bin(search.shifts_.back()) + 1;
+    const int bins = 2 * edge + 1;
+    const int keep = (overlap && advance > 0 && advance % step == 0 && m > advance)
+        ? (m - advance + step - 1) / step : 0;
+    const auto keep_size = static_cast<std::size_t>(keep) * bins;
+    std::size_t cached_rows = 0;
+    if (overlap) {
+      if (first_start >= overlap->first_start_) cached_rows = overlap->powers_.size() / bins;
+      overlap->powers_.resize(std::max(cached_rows * bins, keep_size));
+    }
     std::vector<Complex> coarse(coarse_size);
-    std::vector<double> peaks(coarse_size);
-    const auto scan_start = [&](int start) {
-      for (int i = 0; i < h; ++i) coarse[i] = x[start + i] * std::conj(reference_[i]);
-      std::fill(coarse.begin() + h, coarse.end(), Complex{});
-      fft(coarse, true);
-      const double scale = inv[start] / h;
-      for (int bin = 0; bin < coarse_size; ++bin) {
-        peaks[bin] = std::max(peaks[bin], std::norm(coarse[bin]) * scale);
+    std::vector<double> peaks(bins);
+    const auto scan_start = [&](int start, bool aligned) {
+      const double* cached = nullptr;
+      if (overlap && aligned) {
+        const auto offset = first_start + start - overlap->first_start_;
+        if (offset >= 0 && offset % step == 0 &&
+            static_cast<std::uint64_t>(offset / step) < cached_rows) {
+          cached = overlap->powers_.data() + (offset / step) * bins;
+        }
+      }
+      if (!cached) {
+        for (int i = 0; i < h; ++i) {
+          coarse[i] = x[start + i] * std::conj(search.reference_[i]);
+        }
+        std::fill(coarse.begin() + h, coarse.end(), Complex{});
+        fft(coarse, true);
+      }
+      const double scale = inv_energy_[start] / h;
+      double* next = (keep && aligned && start >= advance)
+          ? overlap->powers_.data() + ((start - advance) / step) * bins : nullptr;
+      if (cached) {
+        for (int i = 0; i < bins; ++i) peaks[i] = std::max(peaks[i], cached[i] * scale);
+        // Windows advance monotonically. The new row is below this cached
+        // row in the buffer, so copying it cannot overwrite a future input.
+        if (next) std::copy_n(cached, bins, next);
+        return;
+      }
+      // Retain the unnormalized powers; a neighboring window has its own
+      // energy prefix and floor, even for these identical preamble samples.
+      int bin = coarse_size - edge;
+      for (int i = 0; i < bins; ++i) {
+        const double power = std::norm(coarse[bin]);
+        peaks[i] = std::max(peaks[i], power * scale);
+        if (next) next[i] = power;
+        if (++bin == coarse_size) bin = 0;
       }
     };
-    constexpr int step = 4;
-    for (int start = 0; start < m; start += step) scan_start(start);
-    if ((m - 1) % step != 0) scan_start(m - 1);
-    bool any = false;
-    for (int row = 0; row < shift_count_; ++row) {
-      const int bin = static_cast<int>(std::lround(
-          shifts_[row] * bin_hz_ * coarse_size / kFrontEndRate));
-      double nearby = 0;
-      for (int shift = -1; shift <= 1; ++shift) {
-        nearby = std::max(nearby, peaks[(coarse_size + bin + shift) % coarse_size]);
-      }
-      shortlist[row] = nearby >= threshold * 0.55;
-      any |= shortlist[row];
+    for (int start = 0; start < m; start += step) scan_start(start, true);
+    if ((m - 1) % step != 0) scan_start(m - 1, false);
+    if (overlap) {
+      overlap->powers_.resize(keep_size);
+      overlap->first_start_ = first_start + advance;
     }
-    if (!any) return std::nullopt;
+    bool any = false;
+    for (int row = 0; row < search.shift_count_; ++row) {
+      const int bin = edge + coarse_bin(search.shifts_[row]);
+      const double nearby = std::max({peaks[bin - 1], peaks[bin], peaks[bin + 1]});
+      shortlist_[row] = nearby >= threshold * 0.55;
+      any |= shortlist_[row];
+    }
+    if (!any) return;
   }
 
-  std::vector<Complex> spectrum(static_cast<std::size_t>(fft_size_),
-                                Complex{0.0, 0.0});
-  std::copy(x.begin(), x.end(), spectrum.begin());
-  fft(spectrum, true);
+  input_spectrum_.resize(search.fft_size_);
+  std::copy(x.begin(), x.end(), input_spectrum_.begin());
+  fft(input_spectrum_, true);
+  work_.resize(search.fft_size_ * kFineBatch);
+  row_peaks_.resize(search.shift_count_);
+}
 
-  std::vector<Complex> work(static_cast<std::size_t>(fft_size_));
+void Search::Window::correlate(std::span<const int> rows) {
+  const int size = search_.fft_size_;
+  const int batch = static_cast<int>(rows.size());
+  for (int lane = 0; lane < batch; ++lane) {
+    const int shift = search_.shifts_[rows[lane]];
+    const int split = shift < 0 ? size + shift : shift;
+    const auto* filter = search_.spectrum_.data();
+    auto* work = work_.data() + lane * size;
+    for (int j = 0; j < split; ++j) work[j] = input_spectrum_[j] * filter[size - split + j];
+    for (int j = split; j < size; ++j) work[j] = input_spectrum_[j] * filter[j - split];
+  }
+  const js8next_pocketfft::shape_t shape{rows.size(), static_cast<std::size_t>(size)};
+  const auto stride = static_cast<std::ptrdiff_t>(sizeof(Complex));
+  const js8next_pocketfft::stride_t strides{size * stride, stride};
+  js8next_pocketfft::c2c<double>(shape, strides, strides, {1}, false, work_.data(),
+                               work_.data(), 1.0 / size, 1);
+  for (int lane = 0; lane < batch; ++lane) {
+    auto& peak = row_peaks_[rows[lane]];
+    const auto* work = work_.data() + lane * size;
+    for (std::size_t b = 0; b < inv_energy_.size(); ++b) {
+      const double stat = std::norm(work[b]) * inv_energy_[b];
+      if (stat > peak.score) peak = {stat, static_cast<int>(b)};
+    }
+  }
+}
+
+std::optional<Lock> Search::Window::scan(std::span<const FrequencyExclusion> excluded) {
+  if (input_spectrum_.empty()) return std::nullopt;
+  const auto& search = search_;
+  const int h = search.reference_samples_;
+  std::vector<int> candidates;
+  std::array<int, kFineBatch> pending;
+  std::size_t count = 0;
   int best_row = 0;
   int best_pos = 0;
   double best_stat = -1.0;
-  for (int row = 0; row < shift_count_; ++row) {
-    if (!shortlist[row]) continue;
-    const double row_hz = shifts_[static_cast<std::size_t>(row)] * bin_hz_;
+  for (int row = 0; row < search.shift_count_; ++row) {
+    if (!shortlist_[row]) continue;
+    const double row_hz = search.shifts_[row] * search.bin_hz_;
     if (std::any_of(excluded.begin(), excluded.end(),
                     [row_hz](const FrequencyExclusion& interval) {
                       return row_hz >= interval.low_hz && row_hz <= interval.high_hz;
                     })) {
       continue;
     }
-    const int shift = shifts_[static_cast<std::size_t>(row)];
-    int source = (fft_size_ - shift) % fft_size_;
-    if (source < 0) source += fft_size_;
-    for (int j = 0; j < fft_size_; ++j) {
-      work[static_cast<std::size_t>(j)] =
-          spectrum[static_cast<std::size_t>(j)] *
-          spectrum_[static_cast<std::size_t>(source)];
-      if (++source == fft_size_) source = 0;
-    }
-    fft(work, false);
-    for (int b = 0; b < m; ++b) {
-      const double stat = std::norm(work[static_cast<std::size_t>(b)]) *
-                          inv[static_cast<std::size_t>(b)];
-      if (stat > best_stat) {
-        best_stat = stat;
-        best_row = row;
-        best_pos = b;
+    candidates.push_back(row);
+    if (row_peaks_[row].score < 0.0) {
+      pending[count++] = row;
+      if (count == pending.size()) {
+        correlate(pending);
+        count = 0;
       }
     }
   }
-  if (best_stat < threshold * 0.89) return std::nullopt;
+  if (count != 0) correlate(std::span(pending).first(count));
+  for (int row : candidates) {
+    const auto& peak = row_peaks_[row];
+    if (peak.score > best_stat) {
+      best_stat = peak.score;
+      best_row = row;
+      best_pos = peak.position;
+    }
+  }
+  if (best_stat < threshold_ * 0.89) return std::nullopt;
 
-  double freq = static_cast<double>(shifts_[static_cast<std::size_t>(best_row)]) *
-                bin_hz_;
+  const double bin_hz = search.bin_hz_;
+  double freq = search.shifts_[best_row] * bin_hz;
   std::vector<Complex> z(static_cast<std::size_t>(h));
   for (int i = 0; i < h; ++i) {
     z[static_cast<std::size_t>(i)] =
-        x[static_cast<std::size_t>(best_pos + i)] *
-        std::conj(reference_[static_cast<std::size_t>(i)]);
+        samples_[best_pos + i] * std::conj(search.reference_[i]);
   }
 
   const auto magnitude = [&](double candidate) {
@@ -328,14 +415,14 @@ std::optional<Lock> Search::scan(
         std::polar(1.0, -2.0 * std::numbers::pi * candidate / kFrontEndRate);
     Complex phasor = std::polar(
         1.0, -2.0 * std::numbers::pi * candidate *
-                 time_[0]);
+                  search.time_[0]);
     for (int i = 0; i < h; ++i) {
       sum += z[static_cast<std::size_t>(i)] * phasor;
       phasor *= step;
       if ((i & 1023) == 1023 && i + 1 < h) {
         phasor = std::polar(
             1.0, -2.0 * std::numbers::pi * candidate *
-                     time_[static_cast<std::size_t>(i + 1)]);
+                      search.time_[static_cast<std::size_t>(i + 1)]);
       }
     }
     return std::abs(sum);
@@ -343,8 +430,8 @@ std::optional<Lock> Search::scan(
 
   // Bounded one-dimensional maximization of the preamble correlation. The
   // main lobe is wider than one FFT bin, so golden section is well behaved.
-  double low = freq - bin_hz_;
-  double high = freq + bin_hz_;
+  double low = freq - bin_hz;
+  double high = freq + bin_hz;
   constexpr double kPhi = 0.6180339887498949;
   double c = high - kPhi * (high - low);
   double d = low + kPhi * (high - low);
@@ -374,9 +461,9 @@ std::optional<Lock> Search::scan(
   }
   const double correlation = magnitude(freq);
   const double metric =
-      correlation * correlation * inv[static_cast<std::size_t>(best_pos)] /
+      correlation * correlation * inv_energy_[best_pos] /
       static_cast<double>(h);
-  if (metric < threshold || std::abs(freq) > span_hz_ + 0.12) {
+  if (metric < threshold_ || std::abs(freq) > search.span_hz_ + 0.12) {
     return std::nullopt;
   }
 
@@ -385,21 +472,21 @@ std::optional<Lock> Search::scan(
   const Complex step =
       std::polar(1.0, -2.0 * std::numbers::pi * freq / kFrontEndRate);
   Complex phasor =
-      std::polar(1.0, -2.0 * std::numbers::pi * freq * time_[0]);
+      std::polar(1.0, -2.0 * std::numbers::pi * freq * search.time_[0]);
   for (int i = 0; i < h; ++i) {
     y[static_cast<std::size_t>(i)] = z[static_cast<std::size_t>(i)] * phasor;
     phasor *= step;
     if ((i & 1023) == 1023 && i + 1 < h) {
       phasor = std::polar(
           1.0, -2.0 * std::numbers::pi * freq *
-                   time_[static_cast<std::size_t>(i + 1)]);
+                    search.time_[static_cast<std::size_t>(i + 1)]);
     }
   }
 
   Complex mean{0.0, 0.0};
   for (const Complex& value : y) mean += value;
   mean /= static_cast<double>(h);
-  const int ns = profile_.symbol_samples(static_cast<int>(kFrontEndRate));
+  const int ns = search.profile_.symbol_samples(static_cast<int>(kFrontEndRate));
   const double amp = std::abs(mean) * std::sqrt(static_cast<double>(ns));
 
   std::vector<Complex> row(static_cast<std::size_t>(ns));
@@ -414,11 +501,11 @@ std::optional<Lock> Search::scan(
   peak /= static_cast<double>(kPreambleSymbols);
 
   const double energy =
-      prefix[static_cast<std::size_t>(best_pos + h)] -
-      prefix[static_cast<std::size_t>(best_pos)];
-  double noise_floor =
-      (energy / static_cast<double>(h) - amp * amp / static_cast<double>(ns)) /
-      factor_;
+      energy_prefix_[best_pos + h] - energy_prefix_[best_pos];
+  const double signal_power = std::norm(mean);
+  const double noise_power =
+      (energy / static_cast<double>(h) - signal_power) / search.factor_;
+  double noise_floor = noise_power;
   noise_floor = std::max(1e-24, noise_floor);
   noise_floor = std::max(noise_floor, amp * amp / 200.0);
   if (peak > 14.0 * noise_floor && amp * amp < 0.32 * peak) {
@@ -432,6 +519,13 @@ std::optional<Lock> Search::scan(
   lock.metric = metric;
   lock.amp = std::clamp(amp * scale, 0.76, 2.6);
   lock.scale = scale;
+  if (signal_power > 0.0 && noise_power > 0.0) {
+    // Match the measured reporting scales of legacy JS8 Normal and Slow.
+    const double legacy_offset_db = search.profile_.mode == Mode::Slow ? 5.0 : 7.0;
+    lock.snr_db =
+        10.0 * std::log10(signal_power / noise_power * kFrontEndRate / 2500.0) -
+        legacy_offset_db;
+  }
   return lock;
 }
 
