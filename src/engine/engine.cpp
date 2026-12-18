@@ -39,9 +39,9 @@
 #include "js8core/js8_80/demod_worker.hpp"
 #include "js8core/js8_80/modem.hpp"
 
-#ifdef JS8CORE_WITH_JS8NEXT
-#include "js8core/js8next/modulator.hpp"
-#include "js8core/js8next/wire.hpp"
+#ifdef JS8CORE_WITH_JS16_120
+#include "js8core/js16_120/modulator.hpp"
+#include "js8core/js16_120/wire.hpp"
 #endif
 
 #include "clock_math.hpp"
@@ -285,27 +285,27 @@ class Js8EngineImpl final : public Js8Engine {
     if (config_.submodes == 0) config_.submodes = default_submode_mask();
     set_submodes(config_.submodes);
 
-    if (config_.js8next_receive && config_.js8next_model_path.empty()) {
-      throw std::invalid_argument("JS8Next receive requires a model path");
+    if (config_.js16_120_receive && config_.js16_120_model_path.empty()) {
+      throw std::invalid_argument("JS16 120 receive requires a model path");
     }
-#ifdef JS8CORE_WITH_JS8NEXT
-    if (!config_.js8next_model_path.empty()) {
-      js8next_codec_ = js8next::Codec::load(config_.js8next_model_path);
+#ifdef JS8CORE_WITH_JS16_120
+    if (!config_.js16_120_model_path.empty()) {
+      js16_120_codec_ = js16_120::Codec::load(config_.js16_120_model_path);
     }
-    if (config_.js8next_receive) {
-      config_.js8next_receive->sample_rate = kCaptureRate;
-      if (!config_.js8next_receive->band) {
-        config_.js8next_receive->band = js8next::ReceiveBand{
+    if (config_.js16_120_receive) {
+      config_.js16_120_receive->sample_rate = kCaptureRate;
+      if (!config_.js16_120_receive->band) {
+        config_.js16_120_receive->band = js16_120::ReceiveBand{
             static_cast<double>(ring_.params.nfa), static_cast<double>(ring_.params.nfb)};
       }
-      js8next_band_ = *config_.js8next_receive->band;
-      js8next_marker_hz_ = config_.js8next_receive->center_hz;
-      js8next_receiver_.emplace(js8next_codec_, *config_.js8next_receive);
-      js8next_thread_ = std::thread([this] { js8next_loop(); });
+      js16_120_band_ = *config_.js16_120_receive->band;
+      js16_120_marker_hz_ = config_.js16_120_receive->center_hz;
+      js16_120_receiver_.emplace(js16_120_codec_, *config_.js16_120_receive);
+      js16_120_thread_ = std::thread([this] { js16_120_loop(); });
     }
 #else
-    if (!config_.js8next_model_path.empty()) {
-      throw std::invalid_argument("JS8Next is disabled in this build");
+    if (!config_.js16_120_model_path.empty()) {
+      throw std::invalid_argument("JS16 120 is disabled in this build");
     }
 #endif
     build_slot_plans();
@@ -322,14 +322,14 @@ class Js8EngineImpl final : public Js8Engine {
 
   ~Js8EngineImpl() override {
     stop();
-#ifdef JS8CORE_WITH_JS8NEXT
-    if (js8next_thread_.joinable()) {
+#ifdef JS8CORE_WITH_JS16_120
+    if (js16_120_thread_.joinable()) {
       {
-        std::lock_guard lock(js8next_rx_mutex_);
-        js8next_stopping_ = true;
+        std::lock_guard lock(js16_120_rx_mutex_);
+        js16_120_stopping_ = true;
       }
-      js8next_cv_.notify_one();
-      js8next_thread_.join();
+      js16_120_cv_.notify_one();
+      js16_120_thread_.join();
     }
 #endif
     shutdown_tx_thread();
@@ -665,9 +665,9 @@ class Js8EngineImpl final : public Js8Engine {
     }
     
     if (produced > 0) {
-#ifdef JS8CORE_WITH_JS8NEXT
-      if (config_.js8next_receive && callbacks_.on_event) {
-        queue_js8next(rx_float_, capture_session,
+#ifdef JS8CORE_WITH_JS16_120
+      if (config_.js16_120_receive && callbacks_.on_event) {
+        queue_js16_120(rx_float_, capture_session,
                       capture_epoch_.load(std::memory_order_acquire));
       }
 #endif
@@ -799,34 +799,34 @@ class Js8EngineImpl final : public Js8Engine {
     return true;
   }
 
-#ifdef JS8CORE_WITH_JS8NEXT
-  bool transmit_js8next(Js8NextTxRequest const& request) override {
-    if (!tx_permitted() || !js8next_codec_.valid() ||
+#ifdef JS8CORE_WITH_JS16_120
+  bool transmit_js16_120(Js16_120TxRequest const& request) override {
+    if (!tx_permitted() || !js16_120_codec_.valid() ||
         !(request.center_hz > 200.0 && request.center_hz < kCaptureRate / 2.0 - 200.0) ||
         !std::isfinite(request.tx_delay_s) || request.tx_delay_s < 0.0 ||
         request.tx_delay_s > static_cast<double>(INT32_MAX) / 1000 ||
-        (request.mode != js8next::Mode::Normal && request.mode != js8next::Mode::Slow)) {
+        (request.mode != js16_120::Mode::Js16_120 && request.mode != js16_120::Mode::Js32_120)) {
       return false;
     }
-    const auto& profile = js8next::profile(request.mode);
+    const auto& profile = js16_120::profile(request.mode);
     std::vector<float> audio;
     try {
       std::vector<std::vector<std::uint8_t>> frames;
       {
-        std::lock_guard lock(js8next_codec_mutex_);
-        frames = js8next_codec_.pack(request.text, profile.payload_bytes);
+        std::lock_guard lock(js16_120_codec_mutex_);
+        frames = js16_120_codec_.pack(request.text, profile.payload_bytes);
       }
       if (frames.empty() || frames.size() > 65536) return false;
       std::vector<std::uint8_t> tones(profile.preamble.begin(), profile.preamble.end());
-      tones.reserve(tones.size() + frames.size() * js8next::kBlockSymbols);
+      tones.reserve(tones.size() + frames.size() * js16_120::kBlockSymbols);
       for (std::size_t i = 0; i < frames.size(); ++i) {
-        auto block = js8next::block_tones(profile, static_cast<std::uint16_t>(i), frames[i]);
+        auto block = js16_120::block_tones(profile, static_cast<std::uint16_t>(i), frames[i]);
         tones.insert(tones.end(), block.begin(), block.end());
       }
-      js8next::WaveformConfig wave;
+      js16_120::WaveformConfig wave;
       wave.sample_rate = kCaptureRate;
       wave.center_hz = request.center_hz;
-      audio = js8next::waveform(profile, tones, wave);
+      audio = js16_120::waveform(profile, tones, wave);
     } catch (const std::exception& e) {
       report_error(e.what());
       return false;
@@ -845,7 +845,7 @@ class Js8EngineImpl final : public Js8Engine {
       tx_resampler_.reset();
       const auto delay = std::llround(request.tx_delay_s * kCaptureRate);
       const auto vox = vox_lead_ms_.load() * kCaptureRate / 1000;
-      js8next_tx_.emplace(Js8NextTurn{std::move(audio), 0, std::max<std::int64_t>(delay, vox)});
+      js16_120_tx_.emplace(Js16_120Turn{std::move(audio), 0, std::max<std::int64_t>(delay, vox)});
     }
     if (start_tx_output()) return true;
     stop_transmit();
@@ -931,20 +931,20 @@ class Js8EngineImpl final : public Js8Engine {
   bool is_transmitting() const override { return tx_active_.load(); }
 
   bool is_transmitting_audio() const override {
-#ifdef JS8CORE_WITH_JS8NEXT
+#ifdef JS8CORE_WITH_JS16_120
     std::lock_guard lock(tx_mutex_);
-    if (js8next_tx_) {
+    if (js16_120_tx_) {
       return tx_active_.load() && tx_ready_.load() &&
-             js8next_tx_->position > 0 && !tx_draining_;
+             js16_120_tx_->position > 0 && !tx_draining_;
     }
 #endif
     return tx_modulator_.is_active() && tx_ready_.load();
   }
 
   int tx_milliseconds_until_audio() const override {
-#ifdef JS8CORE_WITH_JS8NEXT
+#ifdef JS8CORE_WITH_JS16_120
     std::lock_guard lock(tx_mutex_);
-    if (js8next_tx_) return static_cast<int>(js8next_tx_->delay * 1000 / kCaptureRate);
+    if (js16_120_tx_) return static_cast<int>(js16_120_tx_->delay * 1000 / kCaptureRate);
 #endif
     return tx_modulator_.milliseconds_until_active();
   }
@@ -1041,12 +1041,12 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.nfa = std::clamp(lower_hz, 0, nyquist_hz);
     ring_.params.nfb = std::clamp(upper_hz, ring_.params.nfa, nyquist_hz);
     ring_.params.nfqso = std::clamp(preferred_hz, 0, nyquist_hz);
-#ifdef JS8CORE_WITH_JS8NEXT
-    if (config_.js8next_receive) {
-      std::lock_guard rx_lock(js8next_rx_mutex_);
-      js8next_band_ = {static_cast<double>(ring_.params.nfa),
+#ifdef JS8CORE_WITH_JS16_120
+    if (config_.js16_120_receive) {
+      std::lock_guard rx_lock(js16_120_rx_mutex_);
+      js16_120_band_ = {static_cast<double>(ring_.params.nfa),
                        static_cast<double>(ring_.params.nfb)};
-      js8next_marker_hz_ = ring_.params.nfqso;
+      js16_120_marker_hz_ = ring_.params.nfqso;
     }
 #endif
   }
@@ -1281,71 +1281,71 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.syncStats = sync_stats_.load();
   }
 
-#ifdef JS8CORE_WITH_JS8NEXT
-  void queue_js8next(std::span<const float> samples, std::uint64_t session,
+#ifdef JS8CORE_WITH_JS16_120
+  void queue_js16_120(std::span<const float> samples, std::uint64_t session,
                     std::uint64_t epoch) {
     // A late decoder skips to the next contiguous portion of capture. Keep
-    // enough audio for offline callers to submit a complete Slow turn.
+    // enough audio for offline callers to submit a complete JS32 120 turn.
     constexpr std::size_t max_samples = 120 * kCaptureRate;
-    std::lock_guard lock(js8next_rx_mutex_);
-    const bool changed = session != js8next_rx_session_ || epoch != js8next_rx_epoch_;
-    if (changed || js8next_pending_samples_ + samples.size() > max_samples) {
-      js8next_audio_.clear();
-      js8next_pending_samples_ = 0;
-      js8next_rx_session_ = session;
-      js8next_rx_epoch_ = epoch;
-      ++js8next_stream_;
+    std::lock_guard lock(js16_120_rx_mutex_);
+    const bool changed = session != js16_120_rx_session_ || epoch != js16_120_rx_epoch_;
+    if (changed || js16_120_pending_samples_ + samples.size() > max_samples) {
+      js16_120_audio_.clear();
+      js16_120_pending_samples_ = 0;
+      js16_120_rx_session_ = session;
+      js16_120_rx_epoch_ = epoch;
+      ++js16_120_stream_;
     }
     samples = samples.last(std::min(samples.size(), max_samples));
     while (!samples.empty()) {
       const auto count = std::min(samples.size(), static_cast<std::size_t>(kCaptureRate / 2));
-      js8next_audio_.emplace_back(samples.begin(), samples.begin() + count);
-      js8next_pending_samples_ += count;
+      js16_120_audio_.emplace_back(samples.begin(), samples.begin() + count);
+      js16_120_pending_samples_ += count;
       samples = samples.subspan(count);
     }
-    js8next_cv_.notify_one();
+    js16_120_cv_.notify_one();
   }
 
-  void js8next_loop() {
+  void js16_120_loop() {
     std::uint64_t stream = 1;  // The constructor prepares the first receiver.
     for (;;) {
       std::uint64_t session, epoch, next_stream;
-      js8next::ReceiveBand band;
+      js16_120::ReceiveBand band;
       double marker;
       std::vector<float> samples;
       {
-        std::unique_lock lock(js8next_rx_mutex_);
-        js8next_cv_.wait(lock, [this] { return js8next_stopping_ || !js8next_audio_.empty(); });
-        if (js8next_stopping_) return;
-        session = js8next_rx_session_;
-        epoch = js8next_rx_epoch_;
-        next_stream = js8next_stream_;
-        band = js8next_band_;
-        marker = js8next_marker_hz_;
-        samples = std::move(js8next_audio_.front());
-        js8next_audio_.pop_front();
-        js8next_pending_samples_ -= samples.size();
+        std::unique_lock lock(js16_120_rx_mutex_);
+        js16_120_cv_.wait(lock, [this] { return js16_120_stopping_ || !js16_120_audio_.empty(); });
+        if (js16_120_stopping_) return;
+        session = js16_120_rx_session_;
+        epoch = js16_120_rx_epoch_;
+        next_stream = js16_120_stream_;
+        band = js16_120_band_;
+        marker = js16_120_marker_hz_;
+        samples = std::move(js16_120_audio_.front());
+        js16_120_audio_.pop_front();
+        js16_120_pending_samples_ -= samples.size();
       }
       if (!running_.load() || session != session_generation_.load() ||
           epoch != capture_epoch_.load()) continue;
       for (float& sample : samples) sample /= 32768.0f;
       try {
-        std::vector<js8next::ReceiveEvent> events;
+        std::vector<js16_120::ReceiveEvent> events;
         {
-          std::lock_guard lock(js8next_codec_mutex_);
-          if (stream != next_stream || !js8next_receiver_) {
-            auto receive = *config_.js8next_receive;
+          std::lock_guard lock(js16_120_codec_mutex_);
+          if (stream != next_stream || !js16_120_receiver_) {
+            auto receive = *config_.js16_120_receive;
             receive.band = band;
             receive.center_hz = marker;
-            js8next_receiver_.emplace(js8next_codec_, receive);
+            js16_120_receiver_.emplace(js16_120_codec_, receive);
             stream = next_stream;
           }
-          js8next_receiver_->set_band(band, marker);
-          events = js8next_receiver_->feed(samples);
+          js16_120_receiver_->set_band(band, marker);
+          events = js16_120_receiver_->feed(samples);
         }
         for (auto& event : events) emit_event(std::move(event), session, epoch);
       } catch (const std::exception& e) {
-        js8next_receiver_.reset();
+        js16_120_receiver_.reset();
         report_error(e.what());
       }
     }
@@ -1590,17 +1590,17 @@ class Js8EngineImpl final : public Js8Engine {
       return sample;
     }
     if (!tx_active_.load() || tx_draining_) return 0.0f;
-#ifdef JS8CORE_WITH_JS8NEXT
-    if (js8next_tx_) {
-      auto& turn = *js8next_tx_;
+#ifdef JS8CORE_WITH_JS16_120
+    if (js16_120_tx_) {
+      auto& turn = *js16_120_tx_;
       if (turn.delay > 0) {
         --turn.delay;
         return 0.0f;
       }
       if (!tx_ready_.load()) {
         if (turn.position == 0 && ++turn.waiting < 5 * kCaptureRate) return 0.0f;
-        error = turn.position == 0 ? "JS8Next TX aborted: PTT not ready"
-                                   : "JS8Next TX aborted: PTT readiness lost during turn";
+        error = turn.position == 0 ? "JS16 120 TX aborted: PTT not ready"
+                                   : "JS16 120 TX aborted: PTT readiness lost during turn";
         tx_draining_ = true;
         final_source_frame = output_frame;
         return 0.0f;
@@ -1652,8 +1652,8 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void reset_tx_playback_locked(bool starting) {
-#ifdef JS8CORE_WITH_JS8NEXT
-    js8next_tx_.reset();
+#ifdef JS8CORE_WITH_JS16_120
+    js16_120_tx_.reset();
 #endif
     // Queue an untimestamped frame for the UI countdown. Its actual epoch is
     // assigned when the output adapter asks for the first source sample.
@@ -2454,21 +2454,21 @@ class Js8EngineImpl final : public Js8Engine {
   std::vector<float> rx_float_;
   std::vector<std::int16_t> rx_input_;
 
-#ifdef JS8CORE_WITH_JS8NEXT
-  js8next::Codec js8next_codec_;
-  std::mutex js8next_codec_mutex_;
-  std::optional<js8next::Receiver> js8next_receiver_;
-  std::thread js8next_thread_;
-  std::mutex js8next_rx_mutex_;
-  std::condition_variable js8next_cv_;
-  std::deque<std::vector<float>> js8next_audio_;
-  std::size_t js8next_pending_samples_ = 0;
-  std::uint64_t js8next_rx_session_ = 0;
-  std::uint64_t js8next_rx_epoch_ = 0;
-  std::uint64_t js8next_stream_ = 0;
-  bool js8next_stopping_ = false;
-  js8next::ReceiveBand js8next_band_{};
-  double js8next_marker_hz_ = 1500.0;
+#ifdef JS8CORE_WITH_JS16_120
+  js16_120::Codec js16_120_codec_;
+  std::mutex js16_120_codec_mutex_;
+  std::optional<js16_120::Receiver> js16_120_receiver_;
+  std::thread js16_120_thread_;
+  std::mutex js16_120_rx_mutex_;
+  std::condition_variable js16_120_cv_;
+  std::deque<std::vector<float>> js16_120_audio_;
+  std::size_t js16_120_pending_samples_ = 0;
+  std::uint64_t js16_120_rx_session_ = 0;
+  std::uint64_t js16_120_rx_epoch_ = 0;
+  std::uint64_t js16_120_stream_ = 0;
+  bool js16_120_stopping_ = false;
+  js16_120::ReceiveBand js16_120_band_{};
+  double js16_120_marker_hz_ = 1500.0;
 #endif
 
   // Transmit state.
@@ -2490,14 +2490,14 @@ class Js8EngineImpl final : public Js8Engine {
   mutable std::mutex tx_mutex_;
   std::deque<TxFrame> tx_queue_;
   std::optional<TxFrame> tx_current_;
-#ifdef JS8CORE_WITH_JS8NEXT
-  struct Js8NextTurn {
+#ifdef JS8CORE_WITH_JS16_120
+  struct Js16_120Turn {
     std::vector<float> samples;
     std::size_t position;
     std::int64_t delay;
     int waiting = 0;
   };
-  std::optional<Js8NextTurn> js8next_tx_;
+  std::optional<Js16_120Turn> js16_120_tx_;
 #endif
   TxSettings tx_settings_{};
   tx::Modulator tx_modulator_;

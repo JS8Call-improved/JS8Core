@@ -22,7 +22,7 @@ project(js8core
 
 option(JS8CORE_WITH_VARI "Build varicode.cpp (required by the engine)" ON)
 option(JS8CORE_SOFT_DEMAPPER "Use noncoherent soft likelihoods on ordinary decode pass 2" ON)
-option(JS8CORE_WITH_JS8NEXT "Build the JS8Next (ByteFSK OTA/1) modem" OFF)
+option(JS8CORE_WITH_JS16_120 "Build the JS16 120 (ByteFSK OTA/1) modem" OFF)
 if(NOT JS8CORE_WITH_VARI)
   message(FATAL_ERROR "JS8CORE_WITH_VARI=OFF is not supported while the engine depends on varicode")
 endif()
@@ -68,17 +68,17 @@ if(JS8CORE_WITH_VARI)
   )
 endif()
 
-if(JS8CORE_WITH_JS8NEXT)
-  target_compile_definitions(js8core PRIVATE JS8CORE_WITH_JS8NEXT)
+if(JS8CORE_WITH_JS16_120)
+  target_compile_definitions(js8core PRIVATE JS8CORE_WITH_JS16_120)
   target_sources(js8core PRIVATE
-    src/js8next/codec.cpp
-    src/js8next/fec.cpp
-    src/js8next/frontend.cpp
-    src/js8next/modulator.cpp
-    src/js8next/receiver.cpp
-    src/js8next/refine.cpp
-    src/js8next/tracker.cpp
-    src/js8next/wire.cpp
+    src/js16_120/codec.cpp
+    src/js16_120/fec.cpp
+    src/js16_120/frontend.cpp
+    src/js16_120/modulator.cpp
+    src/js16_120/receiver.cpp
+    src/js16_120/refine.cpp
+    src/js16_120/tracker.cpp
+    src/js16_120/wire.cpp
   )
 endif()
 
@@ -134,58 +134,58 @@ if(BUILD_TESTING)
   add_test(NAME js8core-version COMMAND js8core-version-test)
 endif()
 
-if(JS8CORE_WITH_JS8NEXT)
-  add_executable(js8next-wire-test EXCLUDE_FROM_ALL tools/js8next_wire_test.cpp)
-  target_compile_features(js8next-wire-test PRIVATE cxx_std_20)
-  target_include_directories(js8next-wire-test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
-  target_link_libraries(js8next-wire-test PRIVATE js8core)
+if(JS8CORE_WITH_JS16_120)
+  add_executable(js16_120-wire-test EXCLUDE_FROM_ALL tools/js16_120_wire_test.cpp)
+  target_compile_features(js16_120-wire-test PRIVATE cxx_std_20)
+  target_include_directories(js16_120-wire-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_link_libraries(js16_120-wire-test PRIVATE js8core)
   if(BUILD_TESTING)
-    add_test(NAME js8next-wire COMMAND js8next-wire-test)
+    add_test(NAME js16_120-wire COMMAND js16_120-wire-test)
   endif()
 
-  add_executable(js8next-frontend-test EXCLUDE_FROM_ALL
-    tools/js8next_frontend_test.cpp)
-  target_compile_features(js8next-frontend-test PRIVATE cxx_std_20)
-  target_link_libraries(js8next-frontend-test PRIVATE js8core)
+  add_executable(js16_120-frontend-test EXCLUDE_FROM_ALL
+    tools/js16_120_frontend_test.cpp)
+  target_compile_features(js16_120-frontend-test PRIVATE cxx_std_20)
+  target_link_libraries(js16_120-frontend-test PRIVATE js8core)
   if(BUILD_TESTING)
-    add_test(NAME js8next-frontend COMMAND js8next-frontend-test)
+    add_test(NAME js16_120-frontend COMMAND js16_120-frontend-test)
   endif()
 
-  add_executable(js8next-interval-test EXCLUDE_FROM_ALL
-    tools/js8next_interval_test.cpp)
-  target_compile_features(js8next-interval-test PRIVATE cxx_std_20)
-  target_include_directories(js8next-interval-test PRIVATE
+  add_executable(js16_120-interval-test EXCLUDE_FROM_ALL
+    tools/js16_120_interval_test.cpp)
+  target_compile_features(js16_120-interval-test PRIVATE cxx_std_20)
+  target_include_directories(js16_120-interval-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   if(BUILD_TESTING)
-    add_test(NAME js8next-interval COMMAND js8next-interval-test)
+    add_test(NAME js16_120-interval COMMAND js16_120-interval-test)
   endif()
 
-  add_executable(js8next-fec-test EXCLUDE_FROM_ALL tools/js8next_fec_test.cpp)
-  target_compile_features(js8next-fec-test PRIVATE cxx_std_20)
-  target_include_directories(js8next-fec-test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
-  target_link_libraries(js8next-fec-test PRIVATE js8core)
+  add_executable(js16_120-fec-test EXCLUDE_FROM_ALL tools/js16_120_fec_test.cpp)
+  target_compile_features(js16_120-fec-test PRIVATE cxx_std_20)
+  target_include_directories(js16_120-fec-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_link_libraries(js16_120-fec-test PRIVATE js8core)
   if(BUILD_TESTING)
-    add_test(NAME js8next-fec COMMAND js8next-fec-test)
+    add_test(NAME js16_120-fec COMMAND js16_120-fec-test)
   endif()
 
-  add_executable(js8next-codec-test EXCLUDE_FROM_ALL
-    tools/js8next_codec_test.cpp)
-  target_compile_features(js8next-codec-test PRIVATE cxx_std_20)
-  target_compile_definitions(js8next-codec-test PRIVATE
-    JS8NEXT_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js8next/js8next_model.bin")
-  target_include_directories(js8next-codec-test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js8next)
-  target_link_libraries(js8next-codec-test PRIVATE js8core)
-  add_executable(js8next-receiver-test EXCLUDE_FROM_ALL tools/js8next_receiver_test.cpp)
-  target_compile_definitions(js8next-receiver-test PRIVATE
-    JS8NEXT_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js8next/js8next_model.bin")
-  target_link_libraries(js8next-receiver-test PRIVATE js8core)
+  add_executable(js16_120-codec-test EXCLUDE_FROM_ALL
+    tools/js16_120_codec_test.cpp)
+  target_compile_features(js16_120-codec-test PRIVATE cxx_std_20)
+  target_compile_definitions(js16_120-codec-test PRIVATE
+    JS16_120_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js16_120/js16_120_model.bin")
+  target_include_directories(js16_120-codec-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_link_libraries(js16_120-codec-test PRIVATE js8core)
+  add_executable(js16_120-receiver-test EXCLUDE_FROM_ALL tools/js16_120_receiver_test.cpp)
+  target_compile_definitions(js16_120-receiver-test PRIVATE
+    JS16_120_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js16_120/js16_120_model.bin")
+  target_link_libraries(js16_120-receiver-test PRIVATE js8core)
   if(BUILD_TESTING)
-    add_test(NAME js8next-codec COMMAND js8next-codec-test)
-    set_tests_properties(js8next-codec PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME js8next-receiver COMMAND js8next-receiver-test)
+    add_test(NAME js16_120-codec COMMAND js16_120-codec-test)
+    set_tests_properties(js16_120-codec PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME js16_120-receiver COMMAND js16_120-receiver-test)
   endif()
 endif()
 
@@ -490,8 +490,8 @@ install(TARGETS js8core EXPORT js8coreTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/js8core DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-if(JS8CORE_WITH_JS8NEXT)
-  install(DIRECTORY data/js8next DESTINATION ${CMAKE_INSTALL_DATADIR}/js8core)
+if(JS8CORE_WITH_JS16_120)
+  install(DIRECTORY data/js16_120 DESTINATION ${CMAKE_INSTALL_DATADIR}/js8core)
 endif()
 install(EXPORT js8coreTargets FILE js8coreTargets.cmake
   NAMESPACE js8core:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/js8core)

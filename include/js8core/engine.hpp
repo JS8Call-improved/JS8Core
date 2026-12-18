@@ -12,7 +12,7 @@
 
 #include "js8core/audio.hpp"
 #include "js8core/clock.hpp"
-#include "js8core/js8next/receiver.hpp"
+#include "js8core/js16_120/receiver.hpp"
 #include "js8core/logger.hpp"
 #include "js8core/network.hpp"
 #include "js8core/protocol/varicode.hpp"
@@ -219,7 +219,7 @@ struct Js880Decoded {
 };
 
 using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished,
-                             Spectrum, Js880Decoded, js8next::ReceiveEvent>;
+                             Spectrum, Js880Decoded, js16_120::ReceiveEvent>;
 
 }  // namespace events
 
@@ -295,10 +295,10 @@ struct EngineConfig {
   int enhanced_decode_budget_ms = 250;
   // Separate allowance after Tier 2, on the same preemptible worker.
   int deep_decode_budget_ms = 250;
-  // Set a model path to enable JS8Next TX. Set receive to also enable RX
+  // Set a model path to enable JS16 120 TX. Set receive to also enable RX
   // on the shared 12 kHz capture stream.
-  std::string js8next_model_path;
-  std::optional<js8next::ReceiverConfig> js8next_receive;
+  std::string js16_120_model_path;
+  std::optional<js16_120::ReceiverConfig> js16_120_receive;
 };
 
 // Request to encode and transmit a user message.
@@ -323,9 +323,9 @@ struct TxFrameRequest {
   double tx_delay_s = 0.0;
 };
 
-struct Js8NextTxRequest {
+struct Js16_120TxRequest {
   std::string text;
-  js8next::Mode mode = js8next::Mode::Normal;
+  js16_120::Mode mode = js16_120::Mode::Js16_120;
   double center_hz = 1500.0;
   double tx_delay_s = 0.0;
 };
@@ -386,7 +386,7 @@ public:
                                double tx_delay_s = 0.0) = 0;
   virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
   virtual double js8_80_tx_duration_seconds() const = 0;
-  virtual bool transmit_js8next(Js8NextTxRequest const&) { return false; }
+  virtual bool transmit_js16_120(Js16_120TxRequest const&) { return false; }
 
   // Update the search band and preferred audio offset together, in Hz. The
   // next scheduled decode and its recovery passes use the new settings.
