@@ -9,10 +9,11 @@ The runtime never parses gzip or JSON. `js8core::js16_120::Codec::load()` reads
 the flat little-endian asset directly; the format is documented in
 `tools/js16_120/gen_model_bin.py`.
 
-## Use JS16 120
+## Use JS16 120 and JS32 120
 
-Build with `-DJS8CORE_WITH_JS16_120=ON`. The enabled build installs the model
-and its notices under `share/js8core/js16_120/` by default.
+The modem is enabled by default (`-DJS8CORE_WITH_JS16_120=ON`; pass `OFF` to
+disable it). The enabled build installs the model and its notices under
+`share/js8core/js16_120/` by default.
 
 Set `EngineConfig::js16_120_model_path` to the installed model file (or the
 copy in this directory) and call `Js8Engine::transmit_js16_120()` with a UTF-8

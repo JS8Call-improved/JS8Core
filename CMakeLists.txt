@@ -22,7 +22,7 @@ project(js8core
 
 option(JS8CORE_WITH_VARI "Build varicode.cpp (required by the engine)" ON)
 option(JS8CORE_SOFT_DEMAPPER "Use noncoherent soft likelihoods on ordinary decode pass 2" ON)
-option(JS8CORE_WITH_JS16_120 "Build the JS16 120 (ByteFSK OTA/1) modem" OFF)
+option(JS8CORE_WITH_JS16_120 "Build the JS16 120 / JS32 120 (ByteFSK OTA/1) modem" ON)
 if(NOT JS8CORE_WITH_VARI)
   message(FATAL_ERROR "JS8CORE_WITH_VARI=OFF is not supported while the engine depends on varicode")
 endif()
