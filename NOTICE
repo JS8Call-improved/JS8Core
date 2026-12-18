@@ -9,6 +9,12 @@ varicode mappings, and the index-ordered JSC dictionary required for
 interoperability. The JSC search index and receive FIR are independently
 generated. See docs/protocol-data-provenance.md for the per-table inventory.
 
+The JS16 120 / JS32 120 revision 2 language model is generated from
+MIT-licensed project training text and the Tatoeba English CC0 1.0 corpus.
+The generated model is distributed under the MIT license (see LICENSE).
+Tatoeba source: https://tatoeba.org/en/downloads (Sentences (CC0) export).
+See data/js16_120/README.md for the frozen corpus provenance.
+
 The classification of protocol data does not itself determine copyright
 ownership or establish that a dictionary compilation lacks protected
 selection or arrangement. Review third-party rights before release.

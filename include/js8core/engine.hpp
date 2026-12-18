@@ -12,6 +12,7 @@
 
 #include "js8core/audio.hpp"
 #include "js8core/clock.hpp"
+#include "js8core/js16_120/receiver.hpp"
 #include "js8core/logger.hpp"
 #include "js8core/network.hpp"
 #include "js8core/protocol/varicode.hpp"
@@ -218,7 +219,8 @@ struct Js880Decoded {
   bool is_160 = false;
 };
 
-using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum, Js880Decoded>;
+using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished,
+                             Spectrum, Js880Decoded, js16_120::ReceiveEvent>;
 
 }  // namespace events
 
@@ -294,6 +296,10 @@ struct EngineConfig {
   int enhanced_decode_budget_ms = 250;
   // Separate allowance after Tier 2, on the same preemptible worker.
   int deep_decode_budget_ms = 250;
+  // Set a model path to enable JS16 120 TX. Set receive to also enable RX
+  // on the shared 12 kHz capture stream.
+  std::string js16_120_model_path;
+  std::optional<js16_120::ReceiverConfig> js16_120_receive;
 };
 
 // Request to encode and transmit a user message.
@@ -315,6 +321,13 @@ struct TxFrameRequest {
   int bits = 0;
   int submode = 0;
   double audio_frequency_hz = 0.0;
+  double tx_delay_s = 0.0;
+};
+
+struct Js16_120TxRequest {
+  std::string text;
+  js16_120::Mode mode = js16_120::Mode::Js16_120;
+  double center_hz = 1500.0;
   double tx_delay_s = 0.0;
 };
 
@@ -368,7 +381,7 @@ public:
   // value takes effect at the next captured buffer.
   virtual void set_time_drift_ms(std::int64_t drift_ms) = 0;
   virtual std::int64_t time_drift_ms() const = 0;
-    
+
   virtual bool transmit_js8_80(std::span<const std::uint8_t> payload,
                                double audio_frequency_hz,
                                double tx_delay_s = 0.0) = 0;
@@ -377,6 +390,12 @@ public:
                                 double tx_delay_s = 0.0) = 0;
   virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
   virtual double js8_80_tx_duration_seconds() const = 0;
+  virtual bool transmit_js16_120(Js16_120TxRequest const&) { return false; }
+
+  // Update the search band and preferred audio offset together, in Hz. The
+  // next scheduled decode and its recovery passes use the new settings.
+  virtual void set_rx_search(int lower_hz, int upper_hz,
+                             int preferred_hz) = 0;
 };
 
 std::unique_ptr<Js8Engine> make_engine(EngineConfig const& config,

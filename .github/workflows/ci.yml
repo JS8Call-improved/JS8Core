@@ -37,8 +37,18 @@ jobs:
           js8core-full-rate-timing-test js8core-sample-accurate-sic-test
           js8core-tracked-extraction-test
           js8core-tracked-reference-test
+          js16_120-wire-test js16_120-frontend-test js16_120-interval-test
+          js16_120-fec-test js16_120-codec-test js16_120-receiver-test js16_120-gen-codec-vectors
           js8core-engine-tracking-test js8core-decode-control-test js8core-primary-decode-test
           js8core-decoder-roundtrip-test js8core-engine-smoke-test js8core-wav-decode-test js8core-rig-test js8core-callback-reentrancy-test js8core-compat-header-test js8core-tx-threaded-lifecycle-test js8core-session-lifecycle-test js8core-host-callback-hardening-test js8core-rig-generation-test js8core-android-compat-test
+      - name: Verify reproducible JS16/JS32 120 model and vectors
+        run: |
+          python3 tools/js16_120/gen_model_bin.py build/js16_120_model.bin
+          cmp build/js16_120_model.bin data/js16_120/js16_120_model.bin
+          python3 tools/js16_120/gen_vectors_inc.py build/js16_120_wire_vectors.inc
+          cmp build/js16_120_wire_vectors.inc tools/js16_120/vectors.inc
+          build/js16_120-gen-codec-vectors build/js16_120_model.bin > build/js16_120_codec_vectors.inc
+          cmp build/js16_120_codec_vectors.inc tools/js16_120/codec_vectors.inc
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure --timeout 180
       - name: Download reference WAV fixtures
