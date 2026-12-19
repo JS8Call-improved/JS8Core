@@ -22,6 +22,7 @@ project(js8core
 
 option(JS8CORE_WITH_VARI "Build varicode.cpp (required by the engine)" ON)
 option(JS8CORE_SOFT_DEMAPPER "Use noncoherent soft likelihoods on ordinary decode pass 2" ON)
+option(JS8CORE_WITH_JS16_120 "Build the JS16 120 / JS32 120 modem" ON)
 if(NOT JS8CORE_WITH_VARI)
   message(FATAL_ERROR "JS8CORE_WITH_VARI=OFF is not supported while the engine depends on varicode")
 endif()
@@ -67,6 +68,20 @@ if(JS8CORE_WITH_VARI)
   )
 endif()
 
+if(JS8CORE_WITH_JS16_120)
+  target_compile_definitions(js8core PRIVATE JS8CORE_WITH_JS16_120)
+  target_sources(js8core PRIVATE
+    src/js16_120/codec.cpp
+    src/js16_120/fec.cpp
+    src/js16_120/frontend.cpp
+    src/js16_120/modulator.cpp
+    src/js16_120/receiver.cpp
+    src/js16_120/refine.cpp
+    src/js16_120/tracker.cpp
+    src/js16_120/wire.cpp
+  )
+endif()
+
 add_library(js8core::js8core ALIAS js8core)
 
 if(NOT JS8CORE_SOFT_DEMAPPER)
@@ -81,6 +96,7 @@ target_include_directories(js8core
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor
 )
 target_link_libraries(js8core PUBLIC Threads::Threads)
@@ -116,6 +132,69 @@ add_executable(js8core-version-test EXCLUDE_FROM_ALL tools/version_test.cpp)
 target_link_libraries(js8core-version-test PRIVATE js8core)
 if(BUILD_TESTING)
   add_test(NAME js8core-version COMMAND js8core-version-test)
+endif()
+
+if(JS8CORE_WITH_JS16_120)
+  add_executable(js16_120-wire-test EXCLUDE_FROM_ALL tools/js16_120_wire_test.cpp)
+  target_compile_features(js16_120-wire-test PRIVATE cxx_std_20)
+  target_include_directories(js16_120-wire-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_link_libraries(js16_120-wire-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js16_120-wire COMMAND js16_120-wire-test)
+  endif()
+
+  add_executable(js16_120-frontend-test EXCLUDE_FROM_ALL
+    tools/js16_120_frontend_test.cpp)
+  target_compile_features(js16_120-frontend-test PRIVATE cxx_std_20)
+  target_link_libraries(js16_120-frontend-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js16_120-frontend COMMAND js16_120-frontend-test)
+  endif()
+
+  add_executable(js16_120-interval-test EXCLUDE_FROM_ALL
+    tools/js16_120_interval_test.cpp)
+  target_compile_features(js16_120-interval-test PRIVATE cxx_std_20)
+  target_include_directories(js16_120-interval-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  if(BUILD_TESTING)
+    add_test(NAME js16_120-interval COMMAND js16_120-interval-test)
+  endif()
+
+  add_executable(js16_120-fec-test EXCLUDE_FROM_ALL tools/js16_120_fec_test.cpp)
+  target_compile_features(js16_120-fec-test PRIVATE cxx_std_20)
+  target_include_directories(js16_120-fec-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_link_libraries(js16_120-fec-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js16_120-fec COMMAND js16_120-fec-test)
+  endif()
+
+  add_executable(js16_120-codec-test EXCLUDE_FROM_ALL
+    tools/js16_120_codec_test.cpp)
+  target_compile_features(js16_120-codec-test PRIVATE cxx_std_20)
+  target_compile_definitions(js16_120-codec-test PRIVATE
+    JS16_120_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js16_120/js16_120_model.bin"
+    JS16_120_AIRTIME_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120/airtime_samples.txt")
+  target_include_directories(js16_120-codec-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_link_libraries(js16_120-codec-test PRIVATE js8core)
+  add_executable(js16_120-gen-codec-vectors EXCLUDE_FROM_ALL
+    tools/js16_120/gen_codec_vectors_inc.cpp)
+  target_link_libraries(js16_120-gen-codec-vectors PRIVATE js8core)
+  add_executable(js16_120-receiver-test EXCLUDE_FROM_ALL tools/js16_120_receiver_test.cpp)
+  target_include_directories(js16_120-receiver-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/js16_120)
+  target_compile_definitions(js16_120-receiver-test PRIVATE
+    JS16_120_MODEL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/js16_120/js16_120_model.bin")
+  target_link_libraries(js16_120-receiver-test PRIVATE js8core)
+  if(BUILD_TESTING)
+    add_test(NAME js16_120-codec COMMAND js16_120-codec-test)
+    set_tests_properties(js16_120-codec PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME js16_120-receiver COMMAND js16_120-receiver-test)
+    # Unoptimized builds take longer to replay the full-passband audio fixtures.
+    set_tests_properties(js16_120-receiver PROPERTIES TIMEOUT 420)
+  endif()
 endif()
 
 if(JS8CORE_WITH_VARI)
@@ -419,6 +498,11 @@ install(TARGETS js8core EXPORT js8coreTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/js8core DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(JS8CORE_WITH_JS16_120)
+  install(FILES data/js16_120/js16_120_model.bin data/js16_120/README.md
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/js8core/js16_120)
+  install(FILES LICENSE NOTICE DESTINATION ${CMAKE_INSTALL_DATADIR}/js8core)
+endif()
 install(EXPORT js8coreTargets FILE js8coreTargets.cmake
   NAMESPACE js8core:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/js8core)
 configure_package_config_file(
