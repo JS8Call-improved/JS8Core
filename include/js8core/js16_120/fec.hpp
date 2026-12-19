@@ -35,6 +35,9 @@ class BeamDecoder {
   // paths within `epsilon` of the survivor weight. Returns -1 before any step.
   int draft(std::vector<std::uint8_t>& payload, double epsilon = 1e-4) const;
 
+  // Up to four highest-scoring prefixes, with undecoded payload bits zeroed.
+  std::vector<std::vector<std::uint8_t>> strongest_payloads() const;
+
   // After all 104 slots, true when a surviving path matches the block CRC-32.
   bool check(std::vector<std::uint8_t>& payload) const;
 
@@ -46,8 +49,9 @@ class BeamDecoder {
 };
 
 // JS32 120 deep list search over a full 104 x 32 likelihood block. Returns
-// the CRC-valid payload when one survives the bounded list, otherwise null.
-// Throws std::invalid_argument for a non-JS32 120 profile, a bad sequence,
+// the best payload whose full codeword has sufficient tone evidence,
+// otherwise null. The search scores the CRC tones for each retained payload.
+// Throws std::invalid_argument for a non-JS32 120 profile,
 // width outside [1, 524288], or a likelihood block of the wrong shape.
 std::optional<std::vector<std::uint8_t>> js32_120_list(
     Profile const& profile, std::uint16_t seq, int width,

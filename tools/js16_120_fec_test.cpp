@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -140,8 +141,24 @@ void check_js32_120_list(Report& report, const Profile& p, std::uint16_t seq,
   report.check(got.has_value(), "js32-120 list finds a path");
   if (!got) return;
   report.check(*got == std::vector<std::uint8_t>(payload.begin(),
-                                                 payload.end()),
+                                                  payload.end()),
                "js32-120 list payload " + to_hex(*got));
+
+  // Even a one-entry list can recover when one CRC row favors the wrong
+  // branch, provided the rest of the codeword supports the payload and CRC.
+  const int first_crc = p.payload_symbols();
+  const auto row_begin = ll.begin() + first_crc * p.tones;
+  const auto row_end = row_begin + p.tones;
+  const auto observed = std::max_element(row_begin, row_end);
+  std::fill(row_begin, row_end, 0.0);
+  *observed = -1.0;
+  report.check(js32_120_list(p, seq, 1, ll) == got,
+               "js32-120 list scores the complete CRC suffix");
+
+  // A strong payload is insufficient if none of its CRC tones were observed.
+  std::fill(row_begin, ll.end(), 0.0);
+  report.check(!js32_120_list(p, seq, 4096, ll),
+               "js32-120 list rejects an erased CRC suffix");
 }
 
 std::uint64_t rng_state = 0x243f6a8885a308d3ULL;
@@ -177,14 +194,20 @@ int main() {
                                                 : testdata::kJs32_120LegacySlots;
     const auto grid = make_grid(*p);
     BeamDecoder beam(*p, 0, 128);
+    std::vector<double> likelihoods;
     for (int slot = 0; slot < kBlockSymbols; ++slot) {
       if (grid[slot] >= 0) continue;
       std::vector<double> row(p->tones, -24.0);
       row[slots[slot]] = 0.0;
       beam.step(row);
+      likelihoods.insert(likelihoods.end(), row.begin(), row.end());
     }
     std::vector<std::uint8_t> payload;
     report.check(!beam.check(payload), std::string(p->name) + " rejects legacy CRC");
+    if (p->mode == Mode::Js32_120) {
+      report.check(!js32_120_list(*p, 0, 4096, likelihoods),
+                   "js32-120 deep list rejects legacy CRC");
+    }
   }
 
   // Random likelihoods must not fabricate a CRC-valid payload.

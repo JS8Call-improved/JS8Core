@@ -64,6 +64,11 @@ struct Profile {
   // Total channel-coded bits: payload plus CRC-32.
   constexpr int block_bits() const { return 8 * (payload_bytes + 4); }
 
+  // Number of data symbols through the end of the payload bits.
+  constexpr int payload_symbols() const {
+    return (8 * payload_bytes * kDataSymbols + block_bits() - 1) / block_bits();
+  }
+
   // Per-data-symbol input width for the tree mapping.
   constexpr int width(int i) const {
     const int bits = block_bits();

@@ -874,7 +874,8 @@ struct Codec::Impl {
   }
 
   std::optional<UnpackedFrame> unpack(
-      std::span<const std::uint8_t> frame, int prefix_bits = -1) const {
+      std::span<const std::uint8_t> frame, int prefix_bits = -1,
+      std::vector<std::vector<std::uint8_t>>* boundaries = nullptr) const {
     if (frame.size() != 12 && frame.size() != 14) return std::nullopt;
     const int bits = static_cast<int>(frame.size()) * 8;
     const bool preview = prefix_bits >= 0;
@@ -895,6 +896,11 @@ struct Codec::Impl {
 
     UnpackedFrame out;
     for (int guard = 0; guard < (preview ? 1024 : 1100); ++guard) {
+      if (boundaries && !out.bytes.empty()) {
+        lo.to_be(boundaries->emplace_back(frame.size()).data(), frame.size());
+        hi.sub_u64(1).to_be(boundaries->emplace_back(frame.size()).data(),
+                            frame.size());
+      }
       if (preview && (v == lo || hi.sub_u64(1) <= last)) return out;
       if (v == lo) return out;
       if (v == hi.sub_u64(1)) {
@@ -1035,6 +1041,13 @@ std::string Codec::preview(std::span<const std::uint8_t> frame, int bits) const 
   const auto decoded = impl_->unpack(frame, bits);
   return decoded ? std::string(decoded->bytes.begin(), decoded->bytes.end())
                  : std::string{};
+}
+
+std::vector<std::vector<std::uint8_t>> Codec::frame_boundaries(
+    std::span<const std::uint8_t> frame, int bits) const {
+  std::vector<std::vector<std::uint8_t>> candidates;
+  if (impl_ && bits >= 0) impl_->unpack(frame, bits, &candidates);
+  return candidates;
 }
 
 std::optional<std::string> Codec::join(
