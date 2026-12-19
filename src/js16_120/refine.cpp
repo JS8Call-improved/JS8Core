@@ -127,7 +127,7 @@ void Capture::verify(std::span<const std::uint8_t> tones) {
 std::vector<std::vector<double>> anchored(const Capture& target,
     const std::deque<Capture>& previous, const Capture* following) {
   const Timeline timeline(target, previous, following);
-  if (timeline.group.size() < 2) return {};
+  if (timeline.group.size() < 2 && target.seq != 0) return {};
   std::array<std::vector<Proposal>, 3> seeds;
   for (const auto* part : timeline.group) {
     const double t0 = part->seq - target.seq - 12.0 / kBlockSymbols;
@@ -211,7 +211,6 @@ std::vector<std::vector<double>> anchored(const Capture& target,
 
 std::vector<double> constant_fit(const Capture& target, const std::deque<Capture>& previous) {
   const Timeline timeline(target, previous, nullptr);
-  if (timeline.group.size() < 2) return {};
   std::array<Proposal, 3> best{{{0, {}, -1, {}}, {1, {}, -1, {}}, {2, {}, -1, {}}}};
   for (int j = -60; j <= 60; ++j) {
     const Basis fit{0, 0.035 * j, 0, 0};

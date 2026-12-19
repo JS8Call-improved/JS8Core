@@ -7,6 +7,7 @@
 #include <deque>
 #include <iterator>
 #include <numbers>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -156,7 +157,7 @@ class Session {
   std::optional<CheckedBlock> validate(
       const Codec& codec, std::vector<std::uint8_t> payload,
       std::span<const double> rows, std::uint16_t sequence,
-      Recovery recovery = Recovery::None) const {
+      Recovery recovery = Recovery::None, int evidence_margin_bits = 10) const {
     if (payload.empty()) return std::nullopt;
     const auto encoded = block_tones(profile, sequence, payload);
     const double prior = std::log(static_cast<double>(profile.tones));
@@ -173,7 +174,7 @@ class Session {
       tones.push_back(encoded[i]);
     }
     evidence /= std::numbers::ln2;
-    const double threshold = 8 * profile.payload_bytes + 10;
+    const double threshold = 8 * profile.payload_bytes + evidence_margin_bits;
     if (evidence < threshold) return std::nullopt;
     if ((recovery == Recovery::Deep || recovery == Recovery::FollowingBlock) &&
         (score_sum - kDataSymbols * lock.amp * lock.amp) / std::numbers::ln2 < threshold) {
@@ -192,6 +193,56 @@ class Session {
     auto payload = js32_120_list(profile, sequence, std::min(width * multiplier, 524288), rows);
     if (!payload) return std::nullopt;
     return validate(codec, std::move(*payload), rows, sequence, recovery);
+  }
+
+  std::optional<CheckedBlock> search_frame_boundaries(
+      const Codec& codec, std::span<const double> rows) const {
+    constexpr int kPayloadSlots = kJs32_120.payload_symbols();
+    constexpr int kTones = kJs32_120.tones;
+    constexpr int kCrcSlots = kDataSymbols - kPayloadSlots;
+    std::array<int, kCrcSlots> crc_slots{};
+    std::array<double, kCrcSlots> crc_baselines{};
+    for (int slot = 0, index = 0; slot < kBlockSymbols; ++slot) {
+      if (grid[slot] >= 0) continue;
+      if (index >= kPayloadSlots) {
+        crc_slots[index - kPayloadSlots] = slot;
+        crc_baselines[index - kPayloadSlots] =
+            log_sum_exp(rows.subspan(index * kTones, kTones)) - std::log(kTones);
+      }
+      ++index;
+    }
+
+    // If the arithmetic prefix already identifies the message fragment, its
+    // endpoints give candidate payloads even if later bits fell out of the beam.
+    BeamDecoder replay(profile, seq, width);
+    std::set<std::vector<std::uint8_t>> tried;
+    std::optional<CheckedBlock> best;
+    for (int i = 0, bits = 0; i < kPayloadSlots; ++i) {
+      replay.step(rows.subspan(i * kTones, kTones));
+      bits += profile.width(i);
+      if (i < 15 || (i + 1) % 4 != 0) continue;
+      for (const auto& draft : replay.strongest_payloads()) {
+        for (auto& candidate : codec.frame_boundaries(draft, bits)) {
+          if (!tried.insert(candidate).second) continue;
+          const auto encoded = block_tones(profile, seq, candidate);
+          double crc_evidence = 0.0;
+          for (int i = 0; i < kCrcSlots; ++i) {
+            const int tone = encoded[crc_slots[i]];
+            crc_evidence += rows[(kPayloadSlots + i) * kTones + tone] -
+                            crc_baselines[i];
+          }
+          if (crc_evidence < 20 * std::numbers::ln2) continue;
+          // This narrower search uses only the payload observations to
+          // propose candidates and has already checked the CRC evidence.
+          auto checked =
+              validate(codec, std::move(candidate), rows, seq, Recovery::Deep, 0);
+          if (checked && (!best || checked->evidence > best->evidence)) {
+            best = std::move(checked);
+          }
+        }
+      }
+    }
+    return best;
   }
 
   std::optional<CheckedBlock> decode(const Codec& codec, std::span<const double> post,
@@ -225,19 +276,31 @@ class Session {
       }
       if (support <= 6.0) return std::nullopt;
     }
+    if (auto checked = search_frame_boundaries(codec, post)) return checked;
+    if (auto checked = search_frame_boundaries(codec, alternate)) return checked;
     if (auto checked = deep_search(codec, post, seq, 64)) return checked;
-    if (!history.empty() && history.back().seq + 1 == seq) {
-      const auto fits = detail::anchored(*capture, history);
-      if (!fits.empty()) {
-        if (auto checked = deep_search(codec, fits.front(), seq, 32)) return checked;
-      }
-      if (auto checked = deep_search(codec, detail::constant_fit(*capture, history), seq, 32)) {
+
+    // A secondary channel fit can improve the search, but it should not be
+    // the only fit with enough evidence for the resulting codeword.
+    const auto search_secondary = [&](std::span<const double> fit, int multiplier) {
+      auto checked = deep_search(codec, fit, seq, multiplier);
+      if (!checked) return checked;
+      if (validate(codec, checked->payload, post, seq, Recovery::Deep, 0) ||
+          (fit.data() != alternate.data() &&
+           validate(codec, checked->payload, alternate, seq, Recovery::Deep, 0))) {
         return checked;
       }
+      return std::optional<CheckedBlock>{};
+    };
+    for (const auto& fit : detail::anchored(*capture, history)) {
+      if (auto checked = search_secondary(fit, 32)) return checked;
     }
-    if (auto checked = deep_search(codec, alternate, seq, 32)) return checked;
-    for (double shift : {0.13, -0.13}) {
-      if (auto checked = deep_search(codec, detail::shifted_endpoint(*capture, shift), seq, 16)) {
+    if (auto checked = search_secondary(detail::constant_fit(*capture, history), 32)) {
+      return checked;
+    }
+    if (auto checked = search_secondary(alternate, 32)) return checked;
+    for (double shift : {0.13, -0.13, 0.26, -0.26}) {
+      if (auto checked = search_secondary(detail::shifted_endpoint(*capture, shift), 16)) {
         return checked;
       }
     }

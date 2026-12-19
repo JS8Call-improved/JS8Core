@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -235,6 +236,12 @@ int main(int argc, char** argv) {
         report.check(to_hex(decoded->bytes) == block.decoded_hex,
                      std::string(expected.mode) + " golden seq " +
                          std::to_string(block.seq) + " decoded");
+        if (!decoded->bytes.empty()) {
+          const auto candidates = codec.frame_boundaries(payload, k * 8);
+          report.check(std::find(candidates.begin(), candidates.end(), payload) !=
+                           candidates.end(),
+                       std::string(expected.mode) + " golden frame boundary");
+        }
       }
     }
 

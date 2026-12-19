@@ -22,7 +22,7 @@ struct ReceiverConfig {
   double center_hz = 1500.0;
   std::optional<Mode> mode;  // Empty searches both profiles.
   double search_span_hz = 4.0;
-  double sync_threshold = 15.0;
+  double sync_threshold = 12.0;
   // Minimum preamble score for drafts before the first CRC check.
   double draft_threshold = 21.0;
   int list_size = 8192;

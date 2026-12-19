@@ -53,6 +53,11 @@ class Codec {
   // The preview is provisional and may end within a UTF-8 scalar.
   std::string preview(std::span<const std::uint8_t> frame, int bits) const;
 
+  // Candidate frame boundaries along the arithmetic decoder's shared prefix.
+  // Each candidate still needs to be verified against the complete signal.
+  std::vector<std::vector<std::uint8_t>> frame_boundaries(
+      std::span<const std::uint8_t> frame, int bits) const;
+
   // Join frames (already CRC-verified by the caller) into strict UTF-8.
   std::optional<std::string> join(
       std::span<const std::vector<std::uint8_t>> frames) const;

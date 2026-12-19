@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <numbers>
 #include <stdexcept>
 #include <utility>
 
@@ -166,6 +167,26 @@ class BeamDecoder::Impl {
     return cap;
   }
 
+  std::vector<std::vector<std::uint8_t>> strongest_payloads() const {
+    std::array<const Path*, 4> best{};
+    for (const Path& candidate : paths_) {
+      const auto at = std::find_if(
+          best.begin(), best.end(), [&candidate](const Path* path) {
+            return path == nullptr || path->score < candidate.score;
+          });
+      if (at == best.end()) continue;
+      std::move_backward(at, best.end() - 1, best.end());
+      *at = &candidate;
+    }
+    std::vector<std::vector<std::uint8_t>> result;
+    result.reserve(best.size());
+    for (const Path* path : best) {
+      if (!path) break;
+      result.emplace_back(path->raw.begin(), path->raw.begin() + bytes_);
+    }
+    return result;
+  }
+
   bool check(std::vector<std::uint8_t>& payload) const {
     if (i_ != kDataSlots) return false;
     const Path* best = nullptr;
@@ -226,19 +247,28 @@ bool BeamDecoder::check(std::vector<std::uint8_t>& payload) const {
   return impl_ && impl_->check(payload);
 }
 
+std::vector<std::vector<std::uint8_t>> BeamDecoder::strongest_payloads() const {
+  if (!impl_) return {};
+  return impl_->strongest_payloads();
+}
+
 int BeamDecoder::slots() const { return impl_ ? impl_->slots() : 0; }
 
 namespace {
 
 // A bounded list for JS32 120 replays. Input is 104 x 32 log likelihoods with the
 // pilot positions removed. Selection is binned; path scores stay full
-// precision, and the CRC is only ever used to check a completed path.
+// precision. The CRC suffix is scored against the observed tones.
 class Js32_120List {
  public:
   static constexpr int kBins = 2048;
-  static constexpr int kSlots = 104;
-  static constexpr int kTones = 32;
-  static constexpr int kBytes = 14;
+  static constexpr int kSlots = kDataSymbols;
+  static constexpr int kTones = kJs32_120.tones;
+  static constexpr int kBytes = kJs32_120.payload_bytes;
+  static constexpr int kPayloadBits = 8 * kBytes;
+  static constexpr int kBlockBits = kJs32_120.block_bits();
+  static constexpr int kPayloadSlots = kJs32_120.payload_symbols();
+  static_assert(kPayloadSlots * kBlockBits / kSlots == kPayloadBits);
 
   explicit Js32_120List(int width, const Profile& profile, std::uint16_t seq)
       : width_(width),
@@ -250,16 +280,35 @@ class Js32_120List {
 
   bool decode(std::span<const double> likelihoods,
               std::vector<std::uint8_t>& payload) {
+    // Each payload has only one valid continuation through the CRC slots.
+    std::array<double, kSlots> maxima{};
+    double evidence_offset = kSlots * std::log(kTones);
+    double suffix_offset = (kSlots - kPayloadSlots) * std::log(kTones);
+    for (int i = 0; i < kSlots; ++i) {
+      const double* row = likelihoods.data() + i * kTones;
+      maxima[i] = *std::max_element(row, row + kTones);
+      double sum = 0.0;
+      for (int tone = 0; tone < kTones; ++tone) {
+        sum += std::exp(row[tone] - maxima[i]);
+      }
+      const double correction = std::log(sum);
+      evidence_offset -= correction;
+      if (i >= kPayloadSlots) suffix_offset -= correction;
+    }
+    const double suffix_limit = 10 * std::numbers::ln2 - suffix_offset;
+    if (suffix_limit > 0.0) return false;
+
     int count = 1;
     int pos = 0;
     current_[0] = Js32_120Node{};
     double peak = 0.0;
-    for (int i = 0; i < kSlots; ++i) {
-      const int n = ((i + 1) * 144) / kSlots - pos;
+    double normalization = 0.0;
+    for (int i = 0; i < kPayloadSlots; ++i) {
+      const int n = profile_.width(i);
       const int branches = 1 << n;
       const std::uint64_t key = root(i);
       const double* row = likelihoods.data() + i * kTones;
-      const double top = *std::max_element(row, row + kTones);
+      const double top = maxima[i];
       std::fill(std::begin(freq_), std::end(freq_), 0);
       double hi = -1.0e100;
       for (int j = 0; j < count; ++j) {
@@ -295,7 +344,7 @@ class Js32_120List {
           const unsigned data = static_cast<unsigned>(a) << shift;
           q.raw[static_cast<std::size_t>(byte)] |=
               static_cast<std::uint8_t>(data >> 8);
-          if (byte < 17) {
+          if (shift < 8) {
             q.raw[static_cast<std::size_t>(byte) + 1] |=
                 static_cast<std::uint8_t>(data);
           }
@@ -305,29 +354,84 @@ class Js32_120List {
       current_.swap(next_);
       pos += n;
       count = t;
+      normalization += peak;
       peak = hi;
     }
 
-    bool found = false;
-    double best = -1.0e100;
+    int best_j = -1;
+    // A constructed CRC cannot reject noise by itself. Charge the full
+    // payload search space, with an additional margin if the CRC does not
+    // stand out against the other suffixes for this payload.
+    const double threshold =
+        (kPayloadBits + 10) * std::numbers::ln2 - evidence_offset - normalization;
+    const double strong_threshold = threshold + 10 * std::numbers::ln2;
+    double best_metric = threshold;
     for (int j = 0; j < count; ++j) {
       const Js32_120Node& q = current_[static_cast<std::size_t>(j)];
-      if (q.metric <= best) continue;
-      if (crc_matches(profile_, seq_, q.raw.data(), kBytes)) {
-        best = q.metric;
-        payload.assign(q.raw.begin(), q.raw.begin() + kBytes);
-        found = true;
+      if (q.metric <= best_metric) continue;
+      const std::uint32_t crc =
+          block_crc(profile_, seq_,
+                    std::span<const std::uint8_t>(q.raw.data(), kBytes));
+      std::uint64_t h = q.h;
+      double suffix = 0.0;
+      for (int i = kPayloadSlots;
+           i < kSlots && suffix >= suffix_limit && q.metric + suffix > best_metric;
+           ++i) {
+        const int n = profile_.width(i);
+        const int remaining = kBlockBits - (i + 1) * kBlockBits / kSlots;
+        const unsigned a = (crc >> remaining) & ((1u << n) - 1);
+        const std::uint64_t key = root(i);
+        const std::uint64_t r = hash64(h ^ key);
+        const double* row = likelihoods.data() + i * kTones;
+        suffix += row[tone(r, static_cast<int>(a), kTones)] - maxima[i];
+        h = hash64(h + key + static_cast<std::uint64_t>(a));
+      }
+      const double metric = q.metric + suffix;
+      if (suffix >= suffix_limit && metric > best_metric &&
+          (metric >= strong_threshold || crc_supported(q.h, crc, likelihoods))) {
+        best_metric = metric;
+        best_j = j;
       }
     }
-    return found;
+    if (best_j < 0) return false;
+    const Js32_120Node& q = current_[static_cast<std::size_t>(best_j)];
+    payload.assign(q.raw.begin(), q.raw.begin() + kBytes);
+    return true;
   }
 
  private:
   struct Js32_120Node {
     std::uint64_t h = 0;
     double metric = 0.0;
-    std::array<std::uint8_t, 18> raw{};
+    std::array<std::uint8_t, kBytes> raw{};
   };
+
+  bool crc_supported(std::uint64_t h, std::uint32_t crc,
+                     std::span<const double> likelihoods) const {
+    // Compare each CRC choice to its siblings, using the payload and the
+    // preceding CRC bits as the tree state. Demand evidence equivalent to
+    // 12 bits over the uniform 32-bit suffix prior.
+    constexpr double kMaxCost = 20 * std::numbers::ln2;
+    double cost = 0.0;
+    for (int i = kPayloadSlots; i < kSlots; ++i) {
+      const int n = profile_.width(i);
+      const int branches = 1 << n;
+      const int remaining = kBlockBits - (i + 1) * kBlockBits / kSlots;
+      const unsigned a = (crc >> remaining) & (branches - 1);
+      const std::uint64_t key = root(i);
+      const std::uint64_t r = hash64(h ^ key);
+      const double* row = likelihoods.data() + i * kTones;
+      std::array<double, 4> scores{};
+      for (int j = 0; j < branches; ++j) scores[j] = row[tone(r, j, kTones)];
+      const double peak = *std::max_element(scores.begin(), scores.begin() + branches);
+      double sum = 0.0;
+      for (int j = 0; j < branches; ++j) sum += std::exp(scores[j] - peak);
+      cost += peak - scores[a] + std::log(sum);
+      if (cost > kMaxCost) return false;
+      h = hash64(h + key + a);
+    }
+    return true;
+  }
 
   static int bin(double s) {
     return std::min(kBins - 1, static_cast<int>(-s * 32.0));
